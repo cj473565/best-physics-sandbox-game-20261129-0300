@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bridgewright — a physics sandbox</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #2b3a4a; font-family: system-ui, sans-serif; color: #eee; }
+  #app { width: 1280px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 12px; }
+  header h1 { font-size: 22px; letter-spacing: 0.5px; }
+  header h1 span { color: #ffd23f; }
+  #score { margin-left: auto; font-weight: 600; color: #ffe066; }
+  #challenges { display: flex; gap: 8px; padding: 0 12px 10px; }
+  .challenge { background: #3c556e; color: #dfe9f2; border: 2px solid transparent;
+    border-radius: 8px; padding: 7px 12px; font-size: 14px; cursor: pointer; }
+  .challenge.active { border-color: #ffd23f; color: #fff; }
+  .challenge.done { background: #2f7d4f; }
+  #goal { padding: 0 12px 10px; color: #bcd2e2; font-size: 14px; }
+  #wrap { display: flex; gap: 0; position: relative; }
+  #toolbar { position: absolute; left: 0; top: 0; bottom: 0; width: 150px;
+    background: rgba(51, 70, 90, 0.93); padding: 10px 8px;
+    display: flex; flex-direction: column; gap: 8px; z-index: 2; }
+  .tool { background: #465e76; color: #eef4f8; border: 2px solid transparent;
+    border-radius: 8px; padding: 9px 8px; font-size: 14px; text-align: left; cursor: pointer; }
+  .tool b { display: inline-block; width: 18px; color: #ffd23f; }
+  .tool.active { border-color: #ffd23f; background: #546f8a; }
+  #toolbar label { font-size: 12px; color: #bcd2e2; margin-top: 6px; }
+  #toolbar select { width: 100%; padding: 6px; border-radius: 6px; border: none; font-size: 12px; }
+  #toolbar .sep { border-top: 1px solid #4a6178; margin: 4px 0; }
+  .side-btn { background: #5a3a6e; color: #fff; border: none; border-radius: 8px;
+    padding: 8px; font-size: 13px; cursor: pointer; }
+  .side-btn.active { background: #7a4a9e; }
+  #play { display: block; width: 1280px; height: 720px; background: #7ec3e8; }
+  footer { display: flex; gap: 16px; align-items: center; padding: 8px 12px;
+    color: #9db4c6; font-size: 13px; }
+  footer #hint { color: #ffe066; }
+  footer input[type="range"] { width: 120px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>BRIDGE<span>WRIGHT</span> — a physics sandbox</h1>
+    <div id="score">Score 0 · Parts 0 · Balls left 3</div>
+  </header>
+  <div id="challenges"></div>
+  <div id="goal"></div>
+  <div id="wrap">
+    <div id="toolbar">
+      <label>Material</label>
+      <select id="material">
+        <option value="wood">Wood — bendy, cheap</option>
+        <option value="steel">Steel — strong, dear</option>
+      </select>
+      <div class="sep"></div>
+      <button class="side-btn" id="roll">▶ Roll the ball</button>
+      <button class="side-btn" id="knockdown">● Throw a ball</button>
+      <button class="side-btn" id="pause">⏸ Pause</button>
+      <button class="side-btn" id="wind">≋ Wind: off</button>
+      <button class="side-btn" id="clear">✕ Clear my parts</button>
+      <button class="side-btn" id="reset">↺ Reset challenge</button>
+    </div>
+    <canvas id="play" width="1280" height="720"></canvas>
+  </div>
+  <footer>
+    <span id="hint"></span>
+    <span>Gravity</span>
+    <input type="range" id="gravity" min="0" max="1" step="0.05" value="0.45">
+    <span id="gravity-value">0.45×</span>
+    <span>Keys 1–8 tools · Space pause · C clear · R reset</span>
+  </footer>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
