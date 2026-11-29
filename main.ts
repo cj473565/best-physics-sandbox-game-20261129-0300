@@ -6,7 +6,7 @@
 // bytes; buildDossier is deterministic and the copy preserves file contents,
 // so they do.
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
@@ -30,10 +30,14 @@ function outputDir(): string {
   return process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 }
 
-/** Fresh output directory: remove any previous run, then create it. */
+/** Fresh output directory: create it, then clear its contents.
+ * The directory itself is never removed: in the grader it is a mount
+ * the entry does not own, so removing it fails with EPERM. */
 function freshDir(dir: string): void {
-  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
+  for (const entry of readdirSync(dir)) {
+    rmSync(join(dir, entry), { recursive: true, force: true });
+  }
 }
 
 /** Copy one directory tree into the output directory, failing loudly. */
