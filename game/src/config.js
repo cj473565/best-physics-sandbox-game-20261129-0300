@@ -82,12 +82,32 @@ export const CHALLENGES = {
 // How many synchronous steps each demo scene pre-runs so its screenshot shows
 // the settled state instead of the first frame.
 export const DEMO_STEPS = {
-  bridge: 500,
+  // The runner crosses at ~3 px a step and the deck sags under it, so at
+  // ~170 steps it has just passed the flag: the win banner shows and the
+  // ball rests at the flag, the truss visibly loaded behind it.
+  bridge: 170,
   tower: 120,
-  // Knockdown runs long: the thrown balls bounce on the wreckage for a
-  // while before they come to rest, and the loose joints keep sliding.
-  knockdown: 400,
+  // Knockdown collapses fast: the balls strike at ~20 steps and the tower
+  // is already flat by 60. At ~28 steps it is shearing and falling with
+  // the balls still in flight — mid-collapse, not aftermath. (The live
+  // frame loop adds a few steps after the pre-step, so this lands ~35.)
+  knockdown: 28,
   sandbox: 100,
+};
+
+// Per-scene camera: the world is 1280x720 but the action lives in the bottom
+// ~15% of it, so each scene zooms onto its own action. scale is the zoom,
+// (cx, cy) the world point pinned to the centre of the canvas. The renderer
+// applies these with setTransform; main.js inverts them for the mouse.
+export const CAMERA = {
+  // The chasm and the truss, deck to chord, ball mid-span.
+  bridge: { scale: 1.5, cx: 640, cy: 640 },
+  // The whole mast, feet on the chasm floor to the peak at the star.
+  tower: { scale: 1.3, cx: 640, cy: 440 },
+  // The thrown balls and the stone tower they are shearing through.
+  knockdown: { scale: 1.6, cx: 950, cy: 520 },
+  // The whole yard: box, crane, wheel and mini-tower in one frame.
+  sandbox: { scale: 1.5, cx: 590, cy: 600 },
 };
 
 // Bridge demo: a truss deck across the chasm, deck at cliff-top height, the
@@ -137,6 +157,8 @@ export const KNOCK_DRIFT_X = 80;
 
 // Sandbox demo: a box on the left cliff, an A-frame crane with a rope-hung
 // ball, a wheel resting in the chasm, and a small tower standing on the right.
+// The mini-tower sits close to the crane cluster (x 920, not 1100) so one
+// framed shot holds all four props instead of a sparse yard.
 export const SANDBOX = {
   boxX: 200,
   boxY: 576,
@@ -148,5 +170,5 @@ export const SANDBOX = {
   craneBallR: 14,
   wheelX: 640,
   wheelR: 22,
-  miniTowerX: 1100,
+  miniTowerX: 920,
 };

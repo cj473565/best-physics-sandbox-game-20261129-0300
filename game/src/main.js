@@ -5,7 +5,7 @@
 // shows the settled state — that is what the screenshots capture.
 
 import { CANVAS_H, CANVAS_W, CHALLENGES, DEMO_STEPS, FLAG_X } from './config.js';
-import { drawScene } from './render.js';
+import { cameraFor, drawScene, screenToWorld } from './render.js';
 import {
   TOOL_MATERIALS,
   TOOLS,
@@ -26,14 +26,24 @@ const world = createWorld();
 const tools = createToolState();
 let pointer = null;
 let challenge = 'bridge';
+// The camera view: each scene starts framed on its own action (see CAMERA),
+// and the player may zoom with the wheel and press F to reframe. The view is
+// a copy, so zooming never rewrites the scene's default framing.
+let view = cameraFor('bridge');
 
-/** The canvas position of a mouse event, in game coordinates. */
+/** Reset the view to the current scene's default framing. */
+function fitView() {
+  view = { ...cameraFor(challenge) };
+}
+
+/** The canvas position of a mouse event, in game coordinates. The canvas
+ * may be drawn smaller than its 1280x720 backing store, and the camera may
+ * be zoomed, so both scales are undone here. */
 function canvasPos(event) {
   const rect = canvas.getBoundingClientRect();
-  return {
-    x: ((event.clientX - rect.left) / rect.width) * CANVAS_W,
-    y: ((event.clientY - rect.top) / rect.height) * CANVAS_H,
-  };
+  const sx = ((event.clientX - rect.left) / rect.width) * CANVAS_W;
+  const sy = ((event.clientY - rect.top) / rect.height) * CANVAS_H;
+  return screenToWorld(view, sx, sy);
 }
 
 /** The toolbar: one button per tool, plus the material picker. */
@@ -83,9 +93,10 @@ function buildChallenges() {
   }
 }
 
-/** Switch challenge: load its scene, update the goal line and buttons. */
+/** Switch challenge: load its scene, reframe the camera, update the goal line and buttons. */
 function setChallenge(id) {
   challenge = id;
+  fitView();
   loadScene(world, id);
   document.getElementById('goal').textContent = CHALLENGES[id].goal;
   for (const btn of document.querySelectorAll('#challenges button')) {
@@ -123,12 +134,31 @@ function buildMouse() {
     pointer = null;
     toolCancelDrag(tools);
   });
+  // Wheel zoom: zoom toward the pointer, clamped so the world never flips
+  // inside out or shrinks to a dot. F reframes the current scene.
+  canvas.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      const before = canvasPos(event);
+      view.scale = Math.min(3, Math.max(0.8, view.scale * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      const after = canvasPos(event);
+      // Keep the world point under the pointer still under the pointer.
+      view.cx += before.x - after.x;
+      view.cy += before.y - after.y;
+      pointer = canvasPos(event);
+    },
+    { passive: false },
+  );
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'f' || event.key === 'F') fitView();
+  });
 }
 
 /** The frame loop: one physics tick, then paint. */
 function frame() {
   stepWorld(world);
-  drawScene(ctx, world, world.score, partsCount(world), tools.dragStart, pointer, FLAG_X);
+  drawScene(ctx, world, world.score, partsCount(world), tools.dragStart, pointer, FLAG_X, view);
   requestAnimationFrame(frame);
 }
 

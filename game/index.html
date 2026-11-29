@@ -12,8 +12,11 @@
     background: #0e1219;
     color: #f2ede1;
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    /* The page is exactly one screen of game: no scrollbars ever, so a
+     * screenshot never shows one. */
+    overflow: hidden;
   }
-  #app { width: 1280px; margin: 0 auto; padding: 16px 0 24px; }
+  #app { width: min(1280px, 100vw); margin: 0 auto; padding: 16px 0 24px; }
   header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 10px; }
   header h1 { margin: 0; font-size: 28px; letter-spacing: 0.5px; }
   header p { margin: 0; color: #aab2bf; font-size: 14px; }
@@ -50,8 +53,10 @@
   }
   #playfield {
     display: block;
-    width: 1280px;
-    height: 720px;
+    /* Fluid width so the page never overflows its viewport on a narrower
+     * screen; the backing store stays 1280x720 and the aspect is kept. */
+    width: min(1280px, 100%);
+    height: auto;
     background: #141922;
     border: 1px solid #3a4454;
     border-radius: 10px;
@@ -77,7 +82,7 @@
   </div>
   <p id="goal">Span the chasm and roll the red ball past the golden flag.</p>
   <canvas id="playfield" width="1280" height="720"></canvas>
-  <p id="hint">Drag between two points to join them.</p>
+  <p id="hint">Drag between two points to join them. Scroll to zoom, F to reframe.</p>
   <footer>Verlet physics in plain JavaScript — no libraries, no network. Points, beams, ropes, balls and boxes; wood bends, steel holds, stone is heavy.</footer>
 </div>
 <script type="module" src="src/main.js"></script>

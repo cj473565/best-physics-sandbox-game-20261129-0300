@@ -4,7 +4,7 @@
 // material's colour with a darker edge; circles draw filled with a highlight;
 // the ground draws as solid cliff shapes with a lit top edge.
 
-import { CANVAS_H, CANVAS_W, CLIFF_TOP_Y, STAR } from './config.js';
+import { CAMERA, CANVAS_H, CANVAS_W, CLIFF_TOP_Y, STAR } from './config.js';
 
 const SKY_TOP = '#232c3d';
 const SKY_BOTTOM = '#141922';
@@ -48,34 +48,78 @@ function starPath(ctx, x, y, r) {
   ctx.closePath();
 }
 
-/** The sky, the cliffs and the chasm, painted before anything else. */
-function drawTerrain(ctx, world) {
+const STRESS_WARM = '#e8862e'; // a stick working hard
+const STRESS_HOT = '#e5484d'; // a stick about to snap
+
+/** Blend two #rrggbb colours; t=0 is `from`, t=1 is `to`. */
+function mixHex(from, to, t) {
+  const f = parseInt(from.slice(1), 16);
+  const tt = parseInt(to.slice(1), 16);
+  const r = Math.round(((f >> 16) & 255) + (((tt >> 16) & 255) - ((f >> 16) & 255)) * t);
+  const g = Math.round(((f >> 8) & 255) + (((tt >> 8) & 255) - ((f >> 8) & 255)) * t);
+  const b = Math.round((f & 255) + ((tt & 255) - (f & 255)) * t);
+  return `rgb(${r},${g},${b})`;
+}
+
+/** The camera for a scene: its per-scene framing, or a neutral 1:1 view. */
+export function cameraFor(scene) {
+  return CAMERA[scene] ?? { scale: 1, cx: CANVAS_W / 2, cy: CANVAS_H / 2 };
+}
+
+/** Apply a camera: world point (cx, cy) lands on the canvas centre. */
+export function applyCamera(ctx, camera) {
+  ctx.setTransform(
+    camera.scale,
+    0,
+    0,
+    camera.scale,
+    CANVAS_W / 2 - camera.cx * camera.scale,
+    CANVAS_H / 2 - camera.cy * camera.scale,
+  );
+}
+
+/** The inverse: a point on the canvas back into world coordinates. */
+export function screenToWorld(camera, x, y) {
+  return {
+    x: camera.cx + (x - CANVAS_W / 2) / camera.scale,
+    y: camera.cy + (y - CANVAS_H / 2) / camera.scale,
+  };
+}
+
+/** The sky and the faint construction grid, painted in screen space. */
+function drawSky(ctx) {
   const sky = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
   sky.addColorStop(0, SKY_TOP);
   sky.addColorStop(1, SKY_BOTTOM);
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+}
 
-  // Faint construction grid, so placing parts precisely is easier.
+/** The cliffs and the chasm, painted in world space under the camera. */
+function drawTerrain(ctx, world) {
+  // The grid is drawn wide and tall in world space so a zoomed camera still
+  // sees it across the whole visible frame.
   ctx.strokeStyle = 'rgba(255,255,255,0.04)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let x = 0; x <= CANVAS_W; x += 40) {
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, CANVAS_H);
+  for (let x = -200; x <= CANVAS_W + 200; x += 40) {
+    ctx.moveTo(x, -200);
+    ctx.lineTo(x, CANVAS_H + 300);
   }
-  for (let y = 0; y <= CANVAS_H; y += 40) {
-    ctx.moveTo(0, y);
-    ctx.lineTo(CANVAS_W, y);
+  for (let y = -200; y <= CANVAS_H + 300; y += 40) {
+    ctx.moveTo(-200, y);
+    ctx.lineTo(CANVAS_W + 200, y);
   }
   ctx.stroke();
 
-  // Chasm shadow first, then the two cliff bodies over it.
+  // Chasm shadow first, then the two cliff bodies over it. The ground runs
+  // well past the bottom of the world so a zoomed camera never sees sky
+  // where the cliffs should continue.
   ctx.fillStyle = CHASM_SHADE;
-  ctx.fillRect(420, 620, 440, 100);
+  ctx.fillRect(420, 620, 440, 400);
   ctx.fillStyle = GROUND_FILL;
-  ctx.fillRect(0, 620, 420, 100);
-  ctx.fillRect(860, 620, 420, 100);
+  ctx.fillRect(0, 620, 420, 400);
+  ctx.fillRect(860, 620, 420, 400);
   // Lit top edges on the cliffs and the chasm floor.
   ctx.strokeStyle = GROUND_EDGE;
   ctx.lineWidth = 3;
@@ -117,10 +161,26 @@ function drawFlag(ctx, flagX) {
   ctx.fill();
 }
 
-/** Every stick, as a thick line in its material's colour. */
+/** Every stick, as a thick line in its material's colour — tinted warm, then
+ * hot, as its strain approaches the break strain, so force reads on the
+ * structure before anything snaps. */
 function drawSticks(ctx, world) {
   for (const s of world.sim.sticks) {
-    const [fill, edge, width] = materialColors(s.material);
+    let [fill, edge, width] = materialColors(s.material);
+    // Strain is how far the stick has stretched past its rest length,
+    // relative to how far it may stretch before it breaks. The solver holds
+    // sticks close to rest length (ten passes a step), so the loads it
+    // actually reaches top out near 0.12 of break strain — the ramp is
+    // scaled to that, and the warmest sticks are the ones carrying the
+    // most load: the deck under the ball, the mast under its own weight.
+    const len = Math.hypot(s.b.x - s.a.x, s.b.y - s.a.y);
+    const strain = s.rest > 0 ? Math.abs(len - s.rest) / s.rest : 0;
+    const load = Math.min(1, strain / s.breakStrain);
+    if (load > 0.04) {
+      // Past a whisper of load the stick warms to orange, then to red.
+      const t = Math.min(1, (load - 0.04) / 0.08);
+      fill = t < 0.5 ? mixHex(fill, STRESS_WARM, t * 2) : mixHex(STRESS_WARM, STRESS_HOT, (t - 0.5) * 2);
+    }
     ctx.lineCap = 'round';
     ctx.strokeStyle = edge;
     ctx.lineWidth = width + 2;
@@ -219,8 +279,12 @@ function drawReadouts(ctx, world, score, parts) {
   ctx.textAlign = 'left';
 }
 
-/** Paint one frame: terrain, star, flag, parts, drag ghost, banner, readouts. */
-export function drawScene(ctx, world, score, parts, dragStart, pointer, flagX) {
+/** Paint one frame: sky in screen space, the world under the camera, then
+ * the banner and readouts back in screen space so they never zoom. */
+export function drawScene(ctx, world, score, parts, dragStart, pointer, flagX, camera) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawSky(ctx);
+  applyCamera(ctx, camera ?? cameraFor(world.scene));
   drawTerrain(ctx, world);
   drawStar(ctx);
   drawFlag(ctx, flagX);
@@ -228,6 +292,7 @@ export function drawScene(ctx, world, score, parts, dragStart, pointer, flagX) {
   drawJoints(ctx, world);
   drawCircles(ctx, world);
   drawDragGhost(ctx, dragStart, pointer);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawBanner(ctx, world);
   drawReadouts(ctx, world, score, parts);
 }
