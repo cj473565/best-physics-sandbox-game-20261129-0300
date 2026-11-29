@@ -1,291 +1,431 @@
-// Bridgewright world: what is in the scene and what counts as winning.
-// The world owns the engine's contents that are not the player's own
-// parts: the knockdown tower, the runner ball, the star, the flag, the
-// particles that fly when something snaps, and the three challenges'
-// win checks. Player parts are plain points and sticks too; the world
-// only remembers which ones belong to a box, a wheel or the runner so
-// the renderer can draw them right.
+// Bridgewright — the world: terrain, demo scenes, challenges and build tools.
+// A world is one simulation plus the game layered on top of it: which challenge
+// is running, the score, the win banner, the runner ball's motor, the star and
+// the flag, and the home positions of the knockdown tower's joints (so the game
+// can tell when a joint has been knocked loose).
+//
+// Demo scenes are the solved state of each challenge: the bridge scene shows
+// the truss built and the ball rolling home, the mast scene shows the mast
+// touching the star, the knockdown scene throws the balls and lets the tower
+// fall, and the sandbox scene is a mixed yard of parts. The player-facing
+// challenges reuse the same builders, so what the screenshots show is what
+// the player can build.
 
-import { Engine, makePoint, makeStick, makeCircle } from './physics.js';
-import { WORLD, GROUND, MATERIALS, BALL, WHEEL, BOX, STAR, FLAG, TOWER, CHALLENGES } from './config.js';
+import {
+  BOX_BREAK_STRAIN,
+  BRIDGE,
+  CHALLENGES,
+  CHASM_FLOOR_Y,
+  CLIFF_TOP_Y,
+  FLAG_X,
+  GROUND_SEGS,
+  KNOCK_BALLS,
+  KNOCK_BALL_R,
+  KNOCK_DRIFT_X,
+  KNOCK_FALL_Y,
+  KNOCK_TOWER,
+  KNOCK_WIN_JOINTS,
+  MAST,
+  RUNNER_RADIUS,
+  RUNNER_SPEED,
+  SANDBOX,
+  STAR,
+} from './config.js';
+import { createSim, makeCircle, makePoint, makeStick, stepSim } from './physics.js';
 
-export class World {
-  constructor() {
-    this.engine = new Engine();
-    this.particles = [];
-    this.boxes = []; // {points:[4], sticks:[...]} frames the player or the tower built
-    this.wheels = []; // circle points drawn with spokes
-    this.balls = []; // circle points drawn as balls
-    this.pins = []; // pinned points the player placed
-    this.towerPoints = []; // truss joints, with their home positions
-    this.runner = null; // the ball that rolls across the bridge
-    this.runnerRolling = false; // true once the player presses Roll
-    this.challengeIndex = 0;
-    this.won = { bridge: false, star: false, knockdown: false };
-    this.score = 0;
-    this.partsUsed = 0;
-    this.knockdownBalls = 3;
-    this.message = '';
-    this.messageAt = 0;
-    this.time = 0;
-    this.buildTower();
+/** A fresh world: an empty simulation on the cliff terrain, no challenge yet. */
+export function createWorld() {
+  return {
+    sim: createSim(GROUND_SEGS),
+    scene: 'sandbox',
+    challenge: 'sandbox',
+    score: 0,
+    won: false,
+    banner: '',
+    runner: null,
+    runnerRolling: false,
+    towerJoints: [],
+    ballsThrown: 0,
+    steps: 0,
+  };
+}
+
+/** Wipe every point, stick and circle; the terrain stays. */
+export function clearLevel(world) {
+  world.sim.points.length = 0;
+  world.sim.sticks.length = 0;
+  world.sim.circles.length = 0;
+  world.runner = null;
+  world.runnerRolling = false;
+  world.towerJoints = [];
+  world.ballsThrown = 0;
+  world.score = 0;
+  world.won = false;
+  world.banner = '';
+  world.steps = 0;
+}
+
+function addPoint(world, x, y, pinned, group) {
+  const p = makePoint(x, y, pinned, group);
+  world.sim.points.push(p);
+  return p;
+}
+
+function addStick(world, a, b, material, opts = {}) {
+  const s = makeStick(a, b, material, opts);
+  world.sim.sticks.push(s);
+  return s;
+}
+
+function addBall(world, x, y, r, kind, vx = 0, vy = 0) {
+  const c = makeCircle(x, y, r, kind, vx, vy);
+  world.sim.circles.push(c);
+  return c;
+}
+
+/** A square frame: four corners, four edges, two diagonals, forgiving joints. */
+function addBoxFrame(world, cx, cy, size, group) {
+  const h = size / 2;
+  const tl = addPoint(world, cx - h, cy - h, false, group);
+  const tr = addPoint(world, cx + h, cy - h, false, group);
+  const br = addPoint(world, cx + h, cy + h, false, group);
+  const bl = addPoint(world, cx - h, cy + h, false, group);
+  const opts = { breakStrain: BOX_BREAK_STRAIN, group };
+  addStick(world, tl, tr, 'wood', opts);
+  addStick(world, tr, br, 'wood', opts);
+  addStick(world, br, bl, 'wood', opts);
+  addStick(world, bl, tl, 'wood', opts);
+  addStick(world, tl, br, 'wood', opts);
+  addStick(world, tr, bl, 'wood', opts);
+  return [tl, tr, br, bl];
+}
+
+/**
+ * A truss tower: two columns of joints joined by rungs and diagonals.
+ * `footPinned` anchors the feet; `home` records each joint's start position
+ * so the knockdown check can tell how far it has moved. `diagonals` adds the
+ * bracing diagonals; without them the frame is a ladder that shears and
+ * folds when it is pushed sideways, which is what the knockdown tower wants.
+ */
+function addTrussTower(world, leftX, rightX, footY, topY, levelH, material, group, footPinned, diagonals = true) {
+  const joints = [];
+  const levels = [];
+  for (let y = footY; y >= topY; y -= levelH) {
+    const a = addPoint(world, leftX, y, footPinned && y === footY, group);
+    const b = addPoint(world, rightX, y, footPinned && y === footY, group);
+    levels.push([a, b]);
+    joints.push(a, b);
   }
-
-  get challenge() {
-    return CHALLENGES[this.challengeIndex];
-  }
-
-  setChallenge(i) {
-    this.challengeIndex = i;
-    this.message = '';
-  }
-
-  // ---- structures the world provides ----
-
-  buildTower() {
-    // A truss tower of joined beams on the right cliff. Boxes cannot
-    // stack in this engine — their frames shear apart — so the tower
-    // is a single rigid frame of shared points: two posts, rungs and
-    // diagonals. It stands on its own feet and topples when the balls
-    // hit it, which is exactly the knockdown the challenge wants.
-    const { x, baseY } = TOWER;
-    const half = 34;
-    const step = 40;
-    const levels = 5;
-    const left = [];
-    const right = [];
-    for (let i = 0; i < levels; i++) {
-      const y = baseY - i * step;
-      left.push(this.engine.addPoint(makePoint(x - half, y)));
-      right.push(this.engine.addPoint(makePoint(x + half, y)));
-    }
-    this.towerPoints = [];
-    for (let i = 0; i < levels; i++) {
-      this.towerPoints.push({ p: left[i], ox: left[i].x, oy: left[i].y });
-      this.towerPoints.push({ p: right[i], ox: right[i].x, oy: right[i].y });
-    }
-    const truss = (a, b) => {
-      const s = this.engine.addStick(makeStick(a, b, 'stone'));
-      // Sturdy enough to stand under its own weight, weak enough
-      // that a ball at full speed breaks it.
-      s.breakStrain = 0.1;
-      return s;
-    };
-    for (let i = 0; i < levels; i++) {
-      truss(left[i], right[i]);
-      if (i < levels - 1) {
-        truss(left[i], left[i + 1]);
-        truss(right[i], right[i + 1]);
-        truss(left[i], right[i + 1]);
-        truss(right[i], left[i + 1]);
+  for (let i = 0; i < levels.length; i++) {
+    const [a, b] = levels[i];
+    addStick(world, a, b, material, { group });
+    if (i + 1 < levels.length) {
+      const [na, nb] = levels[i + 1];
+      addStick(world, a, na, material, { group });
+      addStick(world, b, nb, material, { group });
+      // Alternating diagonals brace the tower without doubling its weight.
+      if (diagonals) {
+        if (i % 2 === 0) addStick(world, a, nb, material, { group });
+        else addStick(world, b, na, material, { group });
       }
     }
   }
-
-  // ---- the bridge runner ----
-
-  // The bridge challenge's vehicle is a single ball, not a cart: a
-  // cart is a rigid frame of circles and sticks, and the frame
-  // solver fights the wheel collisions until the frame oscillates
-  // and tears itself apart. A ball has no frame to break, so it
-  // rolls across a deck the same way every time.
-  buildRunner() {
-    if (this.runner) return;
-    this.runner = this.spawnBall(300, 604);
+  for (const j of joints) {
+    j.hx = j.x;
+    j.hy = j.y;
   }
+  return joints;
+}
 
-  removeRunner() {
-    if (!this.runner) return;
-    this.engine.removePoint(this.runner);
-    this.balls = this.balls.filter((b) => b !== this.runner);
-    this.runner = null;
-    this.runnerRolling = false;
+// ------------------------------------------------------------ demo scenes
+
+/** The bridge: an under-slung truss across the chasm, ends pinned to the cliffs. */
+function buildBridge(world) {
+  const deckPts = [];
+  for (let x = BRIDGE.leftX; x <= BRIDGE.rightX; x += BRIDGE.stepX) {
+    const pinned = x === BRIDGE.leftX || x === BRIDGE.rightX;
+    deckPts.push(addPoint(world, x, BRIDGE.deckY, pinned, 'bridge'));
   }
-
-  // ---- player spawns ----
-
-  spawnBox(cx, cy, size = BOX.size, material = 'wood') {
-    const h = size / 2;
-    const pts = [
-      this.engine.addPoint(makePoint(cx - h, cy - h)),
-      this.engine.addPoint(makePoint(cx + h, cy - h)),
-      this.engine.addPoint(makePoint(cx + h, cy + h)),
-      this.engine.addPoint(makePoint(cx - h, cy + h)),
-    ];
-    const sticks = [
-      this.engine.addStick(makeStick(pts[0], pts[1], material)),
-      this.engine.addStick(makeStick(pts[1], pts[2], material)),
-      this.engine.addStick(makeStick(pts[2], pts[3], material)),
-      this.engine.addStick(makeStick(pts[3], pts[0], material)),
-      this.engine.addStick(makeStick(pts[0], pts[2], material)),
-      this.engine.addStick(makeStick(pts[1], pts[3], material)),
-    ];
-    // A box is a rigid frame: its sticks only give way under a real
-    // slam (a ball at full speed), never from resting contact, or
-    // every box collapses the moment it touches another one.
-    for (const s of sticks) s.breakStrain = 0.6;
-    const box = { points: pts, sticks, material };
-    this.boxes.push(box);
-    this.partsUsed += 1;
-    return box;
+  const chordPts = [];
+  for (let x = BRIDGE.leftX + BRIDGE.stepX; x < BRIDGE.rightX; x += BRIDGE.stepX) {
+    chordPts.push(addPoint(world, x, BRIDGE.chordY, false, 'bridge'));
   }
-
-  spawnBall(x, y) {
-    const c = makeCircle(x, y, BALL.radius, { color: BALL.color, bounce: 0.5, kind: 'ball' });
-    this.engine.addPoint(c);
-    this.balls.push(c);
-    this.partsUsed += 1;
-    return c;
+  for (let i = 0; i + 1 < deckPts.length; i++) {
+    addStick(world, deckPts[i], deckPts[i + 1], 'wood', { group: 'bridge' });
   }
-
-  spawnWheel(x, y) {
-    const c = makeCircle(x, y, WHEEL.radius, { color: WHEEL.color, bounce: 0.2, kind: 'wheel' });
-    this.engine.addPoint(c);
-    this.wheels.push(c);
-    this.partsUsed += 1;
-    return c;
+  for (let i = 0; i + 1 < chordPts.length; i++) {
+    addStick(world, chordPts[i], chordPts[i + 1], 'wood', { group: 'bridge' });
   }
-
-  spawnBeam(x1, y1, x2, y2, material = 'wood') {
-    const a = this.engine.addPoint(makePoint(x1, y1));
-    const b = this.engine.addPoint(makePoint(x2, y2));
-    const s = this.engine.addStick(makeStick(a, b, material));
-    this.partsUsed += 1;
-    return s;
+  // Verticals hang below the deck, so nothing stands in the ball's path.
+  for (let i = 0; i < chordPts.length; i++) {
+    addStick(world, deckPts[i + 1], chordPts[i], 'wood', { group: 'bridge' });
   }
-
-  // Join two points that already exist (snapped ends), so a beam
-  // shares its endpoints with the parts it touches.
-  spawnBeamBetween(a, b, material = 'wood') {
-    const s = this.engine.addStick(makeStick(a, b, material));
-    this.partsUsed += 1;
-    return s;
+  // Diagonals brace every bay, alternating direction, so the truss holds its
+  // shape under the ball instead of sagging into a bowl it rolls back into.
+  // They all hang below the deck, so none stands in the ball's path.
+  for (let i = 0; i < chordPts.length; i++) {
+    if (i % 2 === 0) addStick(world, deckPts[i], chordPts[i], 'wood', { group: 'bridge' });
+    else addStick(world, deckPts[i + 2], chordPts[i], 'wood', { group: 'bridge' });
   }
+  const runner = addBall(world, 300, CLIFF_TOP_Y - RUNNER_RADIUS, RUNNER_RADIUS, 'ball');
+  runner.group = 'bridge';
+  world.runner = runner;
+  world.runnerRolling = true;
+}
 
-  spawnRope(x1, y1, x2, y2) {
-    return this.spawnBeam(x1, y1, x2, y2, 'rope');
+/** The mast: two columns from the chasm floor to a peak that touches the star. */
+function buildMast(world) {
+  const joints = addTrussTower(
+    world,
+    MAST.leftX,
+    MAST.rightX,
+    MAST.footY,
+    MAST.topY,
+    MAST.levelH,
+    'wood',
+    'mast',
+    true,
+  );
+  const topL = joints[joints.length - 2];
+  const topR = joints[joints.length - 1];
+  const peak = addPoint(world, (MAST.leftX + MAST.rightX) / 2, MAST.peakY, false, 'mast');
+  addStick(world, topL, peak, 'wood', { group: 'mast' });
+  addStick(world, topR, peak, 'wood', { group: 'mast' });
+  peak.hx = peak.x;
+  peak.hy = peak.y;
+  // The cap ball rests on the top rung, between the two peak sticks, where
+  // it can sit still: balanced on the bare peak point it rolled off and
+  // fell to the chasm floor. The peak itself is what touches the star.
+  const cap = addBall(world, peak.x, MAST.topY - MAST.ballR, MAST.ballR, 'ball');
+  cap.group = 'mast';
+}
+
+/** The knockdown tower and its three thrown balls. */
+function buildKnockdown(world) {
+  // No diagonals: a ladder frame shears and folds when the balls hit it,
+  // so the tower comes down instead of soaking up the blows.
+  world.towerJoints = addTrussTower(
+    world,
+    KNOCK_TOWER.leftX,
+    KNOCK_TOWER.rightX,
+    KNOCK_TOWER.footY,
+    KNOCK_TOWER.topY,
+    KNOCK_TOWER.levelH,
+    'stone',
+    'tower',
+    false,
+    false,
+  );
+  for (const [x, y, vx, vy] of KNOCK_BALLS) {
+    const ball = addBall(world, x, y, KNOCK_BALL_R, 'ball', vx, vy);
+    ball.group = 'knock';
   }
+  world.ballsThrown = KNOCK_BALLS.length;
+}
 
-  spawnPin(x, y) {
-    const p = this.engine.addPoint(makePoint(x, y, true));
-    this.pins.push(p);
-    this.partsUsed += 1;
-    return p;
+/** The sandbox yard: a box, a crane with a rope-hung ball, a wheel, a tower. */
+function buildSandbox(world) {
+  addBoxFrame(world, SANDBOX.boxX, SANDBOX.boxY, SANDBOX.boxSize, 'sandbox');
+  const footL = addPoint(world, SANDBOX.craneLeftX, CLIFF_TOP_Y, true, 'sandbox');
+  const footR = addPoint(world, SANDBOX.craneRightX, CLIFF_TOP_Y, true, 'sandbox');
+  const apex = addPoint(world, SANDBOX.craneApexX, SANDBOX.craneApexY, false, 'sandbox');
+  addStick(world, footL, apex, 'wood', { group: 'sandbox' });
+  addStick(world, footR, apex, 'wood', { group: 'sandbox' });
+  addStick(world, footL, footR, 'wood', { group: 'sandbox' });
+  const hung = addBall(world, SANDBOX.craneApexX, SANDBOX.craneApexY + 60, SANDBOX.craneBallR, 'ball');
+  hung.group = 'sandbox';
+  addStick(world, apex, hungPointOf(world, hung), 'rope', { rope: true, group: 'sandbox' });
+  const wheel = addBall(world, SANDBOX.wheelX, CHASM_FLOOR_Y - SANDBOX.wheelR, SANDBOX.wheelR, 'wheel');
+  wheel.group = 'sandbox';
+  addTrussTower(world, SANDBOX.miniTowerX, SANDBOX.miniTowerX + 68, CLIFF_TOP_Y, CLIFF_TOP_Y - 120, 40, 'stone', 'sandbox', false);
+}
+
+// A rope needs a point to hold: the ball's own anchor point, riding with it.
+function hungPointOf(world, ball) {
+  const p = addPoint(world, ball.x, ball.y, false, 'sandbox');
+  // Tie the anchor to the ball by stepping it along in stepWorld.
+  ball.anchor = p;
+  return p;
+}
+
+// ------------------------------------------------------------ challenges
+
+/** Load a scene by name: wipe the level, build its demo, set its challenge. */
+export function loadScene(world, name) {
+  clearLevel(world);
+  world.scene = name;
+  world.challenge = name;
+  if (name === 'bridge') buildBridge(world);
+  else if (name === 'tower') buildMast(world);
+  else if (name === 'knockdown') buildKnockdown(world);
+  else buildSandbox(world);
+}
+
+/** How many joints of the knockdown tower have been knocked loose. */
+export function looseJoints(world) {
+  let n = 0;
+  for (const j of world.towerJoints) {
+    if (j.y > KNOCK_FALL_Y || Math.abs(j.x - j.hx) > KNOCK_DRIFT_X) n++;
   }
+  return n;
+}
 
-  // ---- each frame ----
-
-  step() {
-    this.time += 1;
-    // The runner ball rolls right at a steady 3 px a step while it
-    // is short of the flag, once the player has pressed Roll.
-    // Setting its old x each frame is a motor, not a teleport: the
-    // ball still has to be held up by the deck, and if the bridge
-    // gives way it falls into the chasm.
-    if (this.challenge.id === 'bridge' && this.runner && this.runnerRolling && this.runner.x < FLAG.x + 40) {
-      this.runner.ox = this.runner.x - 3;
-    }
-    this.engine.step();
-    for (const s of this.engine.broken) {
-      this.burst((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2, MATERIALS[s.material].color);
-    }
-    // Prune boxes whose frame has lost every stick.
-    this.boxes = this.boxes.filter((b) => b.sticks.some((s) => !s.broken));
-    for (const p of this.particles) {
-      p.x += p.vx;
-      p.y += p.vy;
-      p.vy += 0.25;
-      p.life -= 1;
-    }
-    this.particles = this.particles.filter((p) => p.life > 0);
-    this.checkWins();
+/** The mast's closest approach to the star, in pixels. */
+function mastReach(world) {
+  let best = Infinity;
+  for (const p of world.sim.points) {
+    if (p.group !== 'mast') continue;
+    const d = Math.hypot(p.x - STAR.x, p.y - STAR.y);
+    if (d < best) best = d;
   }
+  return best;
+}
 
-  burst(x, y, color) {
-    for (let i = 0; i < 10; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = 1 + Math.random() * 3;
-      this.particles.push({
-        x, y,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp - 1,
-        life: 25 + Math.random() * 20,
-        color,
-        size: 2 + Math.random() * 3,
-      });
-    }
+function declareWin(world, text) {
+  if (world.won) return;
+  world.won = true;
+  world.score = CHALLENGES[world.challenge].points;
+  world.banner = text;
+}
+
+/** One game tick: motor, physics, win checks, and rope-anchor bookkeeping. */
+export function stepWorld(world) {
+  world.steps++;
+  // The runner's motor: shift its previous position so it rolls right.
+  if (world.runnerRolling && world.runner) {
+    world.runner.px = world.runner.x - RUNNER_SPEED;
   }
-
-  celebrate(x, y) {
-    for (let i = 0; i < 40; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = 1 + Math.random() * 4;
-      const colors = ['#ffd23f', '#ff5d8f', '#4ecdc4', '#7bc96f', '#ff9f43'];
-      this.particles.push({
-        x, y,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp - 2,
-        life: 40 + Math.random() * 30,
-        color: colors[i % colors.length],
-        size: 3 + Math.random() * 3,
-      });
-    }
-  }
-
-  // ---- win checks ----
-
-  checkWins() {
-    if (this.challenge.id === 'bridge' && !this.won.bridge && this.runner) {
-      if (this.runner.x > FLAG.x - 10 && this.runner.y < 640) {
-        this.win('bridge', 'The ball rolled across! +100');
-        this.celebrate(FLAG.x, FLAG.y - 60);
-      }
-    }
-    if (this.challenge.id === 'star' && !this.won.star) {
-      for (const p of this.engine.points) {
-        const d = Math.hypot(p.x - STAR.x, p.y - STAR.y);
-        if (d < STAR.r + 6) {
-          this.win('star', 'You touched the star! +80');
-          this.celebrate(STAR.x, STAR.y);
-          break;
-        }
-      }
-    }
-    if (this.challenge.id === 'knockdown' && !this.won.knockdown) {
-      const fallen = (this.towerPoints || []).filter((t) => {
-        return t.p.y > 640 || Math.abs(t.p.x - t.ox) > 80;
-      }).length;
-      if (fallen >= 6) {
-        this.win('knockdown', `Tower down — ${fallen} joints knocked loose! +60`);
-        this.celebrate(TOWER.x, 480);
-      }
+  stepSim(world.sim);
+  // A rope-hung ball rides on its anchor point: the anchor is the simulated
+  // body (the rope holds it), and the ball follows it after the step.
+  for (const c of world.sim.circles) {
+    if (c.anchor) {
+      c.px = c.anchor.px;
+      c.py = c.anchor.py;
+      c.x = c.anchor.x;
+      c.y = c.anchor.y;
     }
   }
-
-  win(id, text) {
-    this.won[id] = true;
-    this.score += CHALLENGES.find((c) => c.id === id).points;
-    this.message = text;
-    this.messageAt = this.time;
+  if (world.won) return;
+  if (world.challenge === 'bridge' && world.runner) {
+    if (world.runner.x > FLAG_X && world.runner.y < CHASM_FLOOR_Y - 40) {
+      declareWin(world, `The ball rolled across! +${CHALLENGES.bridge.points}`);
+      world.runnerRolling = false; // rest at the flag for the screenshot
+    }
+  } else if (world.challenge === 'tower') {
+    if (mastReach(world) <= STAR.reach) {
+      declareWin(world, `You touched the star! +${CHALLENGES.tower.points}`);
+    }
+  } else if (world.challenge === 'knockdown') {
+    const loose = looseJoints(world);
+    if (loose >= KNOCK_WIN_JOINTS) {
+      declareWin(world, `Tower down — ${loose} joints knocked loose! +${CHALLENGES.knockdown.points}`);
+    }
   }
+}
 
-  clearPlayerParts() {
-    this.engine.points = [];
-    this.engine.sticks = [];
-    this.boxes = [];
-    this.wheels = [];
-    this.balls = [];
-    this.pins = [];
-    this.removeRunner();
-    this.partsUsed = 0;
-    this.buildTower();
+/** Run the simulation forward without rendering (demo pre-stepping). */
+export function preStep(world, n) {
+  for (let i = 0; i < n; i++) stepWorld(world);
+}
+
+/** Count the built parts, for the parts readout. */
+export function partsCount(world) {
+  return world.sim.points.length + world.sim.sticks.length + world.sim.circles.length;
+}
+
+// ------------------------------------------------------------ build tools
+
+function nearestPoint(world, x, y, maxD) {
+  let best = null;
+  let bestD = maxD;
+  for (const p of world.sim.points) {
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < bestD) {
+      best = p;
+      bestD = d;
+    }
   }
+  return best;
+}
 
-  resetChallenge() {
-    this.clearPlayerParts();
-    this.won = { bridge: false, star: false, knockdown: false };
-    this.score = 0;
-    this.knockdownBalls = 3;
-    if (this.challenge.id === 'bridge') this.buildRunner();
+/** Pin tool: anchor a fresh point where the player clicked. */
+export function toolPin(world, x, y) {
+  addPoint(world, x, y, true, 'player');
+}
+
+/** Beam tool: join two points (creating them where none is near). */
+export function toolBeam(world, x0, y0, x1, y1, material) {
+  const a = nearestPoint(world, x0, y0, 28) ?? addPoint(world, x0, y0, false, 'player');
+  const b = nearestPoint(world, x1, y1, 28) ?? addPoint(world, x1, y1, false, 'player');
+  if (a === b) return;
+  addStick(world, a, b, material, { group: 'player' });
+}
+
+/** Rope tool: same as a beam, but the link only pulls. */
+export function toolRope(world, x0, y0, x1, y1) {
+  const a = nearestPoint(world, x0, y0, 28) ?? addPoint(world, x0, y0, false, 'player');
+  const b = nearestPoint(world, x1, y1, 28) ?? addPoint(world, x1, y1, false, 'player');
+  if (a === b) return;
+  addStick(world, a, b, 'rope', { rope: true, group: 'player' });
+}
+
+/** Ball tool: drop a ball where the player clicked. */
+export function toolBall(world, x, y) {
+  addBall(world, x, y, 16, 'ball');
+}
+
+/** Box tool: drop a square frame where the player clicked. */
+export function toolBox(world, x, y) {
+  addBoxFrame(world, x, y, 44, 'player');
+}
+
+/** Erase tool: remove the nearest point (and its sticks), stick, or circle. */
+export function toolErase(world, x, y) {
+  const p = nearestPoint(world, x, y, 24);
+  if (p && !p.pinned) {
+    world.sim.sticks = world.sim.sticks.filter((s) => s.a !== p && s.b !== p);
+    world.sim.points = world.sim.points.filter((q) => q !== p);
+    return;
+  }
+  let bestC = null;
+  let bestD = 30;
+  for (const c of world.sim.circles) {
+    const d = Math.hypot(c.x - x, c.y - y) - c.r;
+    if (d < bestD) {
+      bestC = c;
+      bestD = d;
+    }
+  }
+  if (bestC) {
+    world.sim.circles = world.sim.circles.filter((c) => c !== bestC);
+    if (world.runner === bestC) {
+      world.runner = null;
+      world.runnerRolling = false;
+    }
+    return;
+  }
+  let bestS = null;
+  let bestS2 = 24;
+  for (const s of world.sim.sticks) {
+    const mx = (s.a.x + s.b.x) / 2;
+    const my = (s.a.y + s.b.y) / 2;
+    const d = Math.hypot(mx - x, my - y);
+    if (d < bestS2) {
+      bestS = s;
+      bestS2 = d;
+    }
+  }
+  if (bestS) world.sim.sticks = world.sim.sticks.filter((s) => s !== bestS);
+}
+
+/** Clear tool: wipe everything the player built, keep the demo level. */
+export function clearBuilt(world) {
+  world.sim.points = world.sim.points.filter((p) => p.group !== 'player');
+  world.sim.sticks = world.sim.sticks.filter((s) => s.group !== 'player');
+  world.sim.circles = world.sim.circles.filter((c) => c.group !== 'player');
+  if (world.runner && world.runner.group === 'player') {
+    world.runner = null;
+    world.runnerRolling = false;
   }
 }

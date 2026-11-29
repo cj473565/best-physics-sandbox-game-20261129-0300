@@ -1,18 +1,16 @@
-// A tiny static server for game/ (Node 22, standard library only),
-// so the game can be played locally without a build step:
-//   node serve.ts
-// then open http://localhost:8080 in a desktop browser.
-// Development convenience only, not part of the entry.
+// Bridgewright — a tiny static server for local play-testing.
+// Serves the game/ directory on port 8080. Query strings are stripped before
+// the path is resolved, so `/?scene=bridge` serves the page itself.
 
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { extname, join, resolve } from 'node:path';
+import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const port = 8080;
+const ROOT = resolve(fileURLToPath(new URL('game', import.meta.url)));
+const PORT = 8080;
 
-const MIME = {
+const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -21,24 +19,32 @@ const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
 };
 
-createServer((req, res) => {
-  const raw = req.url.split('?')[0];
-  const path = raw === '/' || raw === '' ? '/index.html' : raw;
-  const file = join(root, path);
-  if (!file.startsWith(root)) {
-    res.writeHead(403);
-    res.end('forbidden');
+function safePath(urlPath: string): string | null {
+  const clean = decodeURIComponent(urlPath.split('?')[0].split('#')[0]);
+  const rel = normalize(clean).replace(/^[/\\]+/, '');
+  const full = join(ROOT, rel);
+  if (!full.startsWith(ROOT)) return null;
+  return full;
+}
+
+const server = createServer((req, res) => {
+  const path = safePath(req.url ?? '/');
+  let file = path;
+  if (file && existsSync(file) && statSync(file).isDirectory()) {
+    file = join(file, 'index.html');
+  }
+  if (!file || !existsSync(file) || !statSync(file).isFile()) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('not found\n');
     return;
   }
-  try {
-    const st = statSync(file);
-    if (!st.isFile()) throw new Error('not a file');
-    res.writeHead(200, { 'Content-Type': MIME[extname(file)] ?? 'application/octet-stream' });
-    createReadStream(file).pipe(res);
-  } catch {
-    res.writeHead(404);
-    res.end('not found');
-  }
-}).listen(port, () => console.log(`Bridgewright at http://localhost:${port}`));
+  res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
+  createReadStream(file).pipe(res);
+});
+
+server.listen(PORT, () => {
+  console.log(`Bridgewright serving game/ at http://localhost:${PORT}/`);
+});

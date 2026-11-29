@@ -1,67 +1,152 @@
-// Bridgewright — a physics sandbox game.
-// Shared constants: world size, materials, challenges, colours.
-// No library, no network: everything the game draws comes from here
-// and the other files under src/.
+// Bridgewright — tuning and layout constants.
+// Everything the simulation, the world builder and the renderer agree on lives here,
+// so a number is changed in exactly one place.
 
-export const WORLD = {
-  width: 1280,
-  height: 720,
-  gravity: 0.45,
-  airDrag: 0.999,
-  iterations: 10,
-  groundFriction: 0.92,
-};
+export const CANVAS_W = 1280;
+export const CANVAS_H = 720;
 
-// The ground is a list of segments. Two cliffs with a chasm between
-// them: the left cliff ends at x=430, the right cliff starts at x=850,
-// both at y=620. The gap is the bridge challenge.
-export const GROUND = [
-  { x1: -40, y1: 620, x2: 430, y2: 620 },
-  { x1: 430, y1: 620, x2: 430, y2: 720 },
-  { x1: 430, y1: 720, x2: 850, y2: 720 },
-  { x1: 850, y1: 620, x2: 850, y2: 720 },
-  { x1: 850, y1: 620, x2: 1320, y2: 620 },
+// Verlet integration: gravity added to velocity each step, and how many times the
+// constraint solver runs per step.
+export const GRAVITY = 0.45;
+export const SOLVER_PASSES = 10;
+export const AIR_DRAG = 0.999;
+
+// The terrain: two flat cliff tops with a chasm between them. Each entry is a
+// ground segment [x1, y1, x2, y2, nx, ny], where (nx, ny) is the outward
+// normal — the direction out of the solid, so the solver can tell a body that
+// has tunnelled inside the terrain from one resting on top of it.
+export const GROUND_SEGS = [
+  [0, 620, 420, 620, 0, -1], // left cliff top: solid below, out is up
+  [420, 620, 420, 700, 1, 0], // left cliff face: solid left, out is right
+  [420, 700, 860, 700, 0, -1], // chasm floor: solid below, out is up
+  [860, 700, 860, 620, -1, 0], // right cliff face: solid right, out is left
+  [860, 620, 1280, 620, 0, -1], // right cliff top: solid below, out is up
 ];
 
-export const CLIFF = { leftEnd: 430, rightStart: 850, top: 620 };
+export const CLIFF_TOP_Y = 620;
+export const CHASM_FLOOR_Y = 700;
+export const CHASM_LEFT_X = 420;
+export const CHASM_RIGHT_X = 860;
 
-// Materials: what a stick is made of decides how far it can stretch
-// before it snaps, and how it looks.
+// Materials: how far a stick may stretch past its rest length before it snaps,
+// and how thick it draws. Ropes never push, only pull.
 export const MATERIALS = {
-  wood: { breakStrain: 0.09, color: '#a9713f', edge: '#7d4f27', width: 7, cost: 1 },
-  steel: { breakStrain: 0.05, color: '#7e93a8', edge: '#55697e', width: 5, cost: 3 },
-  rope: { breakStrain: 0.22, color: '#c8a86a', edge: '#a5824a', width: 3, cost: 1, rope: true },
-  stone: { breakStrain: 0.03, color: '#8d8d94', edge: '#63636a', width: 9, cost: 2 },
+  wood: { breakStrain: 0.14, width: 5 },
+  steel: { breakStrain: 0.1, width: 4 },
+  stone: { breakStrain: 0.08, width: 7 },
+  rope: { breakStrain: 0.25, width: 2 },
 };
 
-// Ball and wheel sizes.
-export const BALL = { radius: 16, color: '#d84a3a', cost: 2 };
-export const WHEEL = { radius: 22, color: '#33333a', cost: 3 };
-export const BOX = { size: 44, color: '#b08954', cost: 2 };
+// Box frames take hard knocks from contact alone, so they get a far more
+// forgiving break strain than the material default.
+export const BOX_BREAK_STRAIN = 0.6;
 
-// The three challenges. Each names its goal, its reward in points,
-// and the zone or object the player must satisfy.
-export const CHALLENGES = [
-  {
-    id: 'bridge',
-    name: 'Span the Gap',
-    goal: 'Build a bridge over the chasm, then press Roll and watch the ball cross it to the flag.',
+// The golden star the mast must touch, and the finish flag the ball must pass.
+export const STAR = { x: 640, y: 180, reach: 26 };
+export const FLAG_X = 800;
+
+// The runner ball: size, and how fast its motor drives it across the bridge.
+export const RUNNER_RADIUS = 18;
+export const RUNNER_SPEED = 3;
+
+// A thrown ball only shoves a structure when it is really moving; a slow ball
+// rolling across a deck must never shove the deck out from under itself.
+export const SHOVE_MIN_SPEED = 6;
+export const SHOVE_SHARE = 0.5;
+
+// Rolling friction: how much of a circle's sideways speed a stick bleeds per pass.
+export const ROLL_FRICTION = 0.1;
+// How much sideways speed a point loses when it rests on a stick or the ground.
+export const REST_FRICTION = 0.3;
+
+// The challenges: id, points, and the goal line shown in the side panel.
+export const CHALLENGES = {
+  bridge: {
     points: 100,
+    goal: 'Span the chasm and roll the red ball past the golden flag.',
   },
-  {
-    id: 'star',
-    name: 'Reach the Star',
-    goal: 'Build a beam mast high enough to touch the golden star. Pins hold, beams bend, stone is heavy.',
+  tower: {
     points: 80,
+    goal: 'Raise a beam mast from the chasm floor until it touches the golden star.',
   },
-  {
-    id: 'knockdown',
-    name: 'Knockdown',
-    goal: 'Three balls, one truss tower. Knock at least six joints loose to win.',
+  knockdown: {
     points: 60,
+    goal: 'Three balls, one stone tower. Knock at least six joints loose.',
   },
-];
+  sandbox: {
+    points: 0,
+    goal: 'Free play — build anything, then knock it down.',
+  },
+};
 
-export const STAR = { x: 640, y: 150, r: 30 };
-export const FLAG = { x: 900, y: 620 };
-export const TOWER = { x: 1020, baseY: 620, rows: 5, cols: 3 };
+// How many synchronous steps each demo scene pre-runs so its screenshot shows
+// the settled state instead of the first frame.
+export const DEMO_STEPS = {
+  bridge: 500,
+  tower: 120,
+  // Knockdown runs long: the thrown balls bounce on the wreckage for a
+  // while before they come to rest, and the loose joints keep sliding.
+  knockdown: 400,
+  sandbox: 100,
+};
+
+// Bridge demo: a truss deck across the chasm, deck at cliff-top height, the
+// lower chord hanging below it. Deck points every 55 px, chord every 55 px.
+export const BRIDGE = {
+  deckY: 620,
+  chordY: 676,
+  stepX: 55,
+  leftX: 420,
+  rightX: 860,
+};
+
+// Mast demo: two columns with rungs and diagonals, feet pinned on the chasm
+// floor, rising to a peak point that touches the star.
+export const MAST = {
+  leftX: 600,
+  rightX: 680,
+  footY: 700,
+  topY: 220,
+  levelH: 40,
+  peakY: 180,
+  ballR: 14,
+};
+
+// Knockdown demo: a stone truss tower on the right cliff, and three balls
+// thrown at it from the left. Each ball is [x, y, vx, vy]. All three share
+// the same horizontal speed so none rear-ends another mid-flight, and they
+// are staggered in height so they strike the tower's upper sections in turn:
+// a hit low on the tower shoves its base and tips it back into the chasm,
+// while a hit high on the tower pushes the top over onto the cliff.
+export const KNOCK_TOWER = {
+  leftX: 1020,
+  rightX: 1088,
+  footY: 620,
+  topY: 460,
+  levelH: 40,
+};
+export const KNOCK_BALLS = [
+  [760, 370, 12, 0],
+  [800, 410, 12, 0],
+  [840, 440, 12, 0],
+];
+export const KNOCK_BALL_R = 16;
+export const KNOCK_WIN_JOINTS = 6;
+export const KNOCK_FALL_Y = 640;
+export const KNOCK_DRIFT_X = 80;
+
+// Sandbox demo: a box on the left cliff, an A-frame crane with a rope-hung
+// ball, a wheel resting in the chasm, and a small tower standing on the right.
+export const SANDBOX = {
+  boxX: 200,
+  boxY: 576,
+  boxSize: 44,
+  craneLeftX: 300,
+  craneRightX: 380,
+  craneApexX: 340,
+  craneApexY: 500,
+  craneBallR: 14,
+  wheelX: 640,
+  wheelR: 22,
+  miniTowerX: 1100,
+};

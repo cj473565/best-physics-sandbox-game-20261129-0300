@@ -1,76 +1,85 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bridgewright — a physics sandbox</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #2b3a4a; font-family: system-ui, sans-serif; color: #eee; }
-  #app { width: 1280px; margin: 0 auto; }
-  header { display: flex; align-items: center; gap: 14px; padding: 10px 12px; }
-  header h1 { font-size: 22px; letter-spacing: 0.5px; }
-  header h1 span { color: #ffd23f; }
-  #score { margin-left: auto; font-weight: 600; color: #ffe066; }
-  #challenges { display: flex; gap: 8px; padding: 0 12px 10px; }
-  .challenge { background: #3c556e; color: #dfe9f2; border: 2px solid transparent;
-    border-radius: 8px; padding: 7px 12px; font-size: 14px; cursor: pointer; }
-  .challenge.active { border-color: #ffd23f; color: #fff; }
-  .challenge.done { background: #2f7d4f; }
-  #goal { padding: 0 12px 10px; color: #bcd2e2; font-size: 14px; }
-  #wrap { display: flex; gap: 0; position: relative; }
-  #toolbar { position: absolute; left: 0; top: 0; bottom: 0; width: 150px;
-    background: rgba(51, 70, 90, 0.93); padding: 10px 8px;
-    display: flex; flex-direction: column; gap: 8px; z-index: 2; }
-  .tool { background: #465e76; color: #eef4f8; border: 2px solid transparent;
-    border-radius: 8px; padding: 9px 8px; font-size: 14px; text-align: left; cursor: pointer; }
-  .tool b { display: inline-block; width: 18px; color: #ffd23f; }
-  .tool.active { border-color: #ffd23f; background: #546f8a; }
-  #toolbar label { font-size: 12px; color: #bcd2e2; margin-top: 6px; }
-  #toolbar select { width: 100%; padding: 6px; border-radius: 6px; border: none; font-size: 12px; }
-  #toolbar .sep { border-top: 1px solid #4a6178; margin: 4px 0; }
-  .side-btn { background: #5a3a6e; color: #fff; border: none; border-radius: 8px;
-    padding: 8px; font-size: 13px; cursor: pointer; }
-  .side-btn.active { background: #7a4a9e; }
-  #play { display: block; width: 1280px; height: 720px; background: #7ec3e8; }
-  footer { display: flex; gap: 16px; align-items: center; padding: 8px 12px;
-    color: #9db4c6; font-size: 13px; }
-  footer #hint { color: #ffe066; }
-  footer input[type="range"] { width: 120px; }
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #0e1219;
+    color: #f2ede1;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #app { width: 1280px; margin: 0 auto; padding: 16px 0 24px; }
+  header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 10px; }
+  header h1 { margin: 0; font-size: 28px; letter-spacing: 0.5px; }
+  header p { margin: 0; color: #aab2bf; font-size: 14px; }
+  #toolbar, #challenges { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  #toolbar .sep { width: 1px; height: 24px; background: #3a4454; margin: 0 4px; }
+  button {
+    background: #232c3d;
+    color: #f2ede1;
+    border: 1px solid #3a4454;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  button:hover { background: #2e3a4f; }
+  button.active { background: #c08a4e; border-color: #c08a4e; color: #14100a; font-weight: 700; }
+  select {
+    background: #232c3d;
+    color: #f2ede1;
+    border: 1px solid #3a4454;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 14px;
+  }
+  label { color: #aab2bf; font-size: 14px; }
+  #goal {
+    background: #1a2230;
+    border: 1px solid #3a4454;
+    border-left: 4px solid #f5c542;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin: 0 0 12px;
+    font-size: 15px;
+  }
+  #playfield {
+    display: block;
+    width: 1280px;
+    height: 720px;
+    background: #141922;
+    border: 1px solid #3a4454;
+    border-radius: 10px;
+    cursor: crosshair;
+  }
+  #hint { color: #aab2bf; font-size: 13px; margin: 10px 0 0; }
+  footer { color: #7d8694; font-size: 12px; margin-top: 12px; }
 </style>
 </head>
 <body>
 <div id="app">
   <header>
-    <h1>BRIDGE<span>WRIGHT</span> — a physics sandbox</h1>
-    <div id="score">Score 0 · Parts 0 · Balls left 3</div>
+    <h1>Bridgewright</h1>
+    <p>A physics sandbox — build with beams, ropes and balls, then break what you built.</p>
   </header>
-  <div id="challenges"></div>
-  <div id="goal"></div>
-  <div id="wrap">
-    <div id="toolbar">
-      <label>Material</label>
-      <select id="material">
-        <option value="wood">Wood — bendy, cheap</option>
-        <option value="steel">Steel — strong, dear</option>
-      </select>
-      <div class="sep"></div>
-      <button class="side-btn" id="roll">▶ Roll the ball</button>
-      <button class="side-btn" id="knockdown">● Throw a ball</button>
-      <button class="side-btn" id="pause">⏸ Pause</button>
-      <button class="side-btn" id="wind">≋ Wind: off</button>
-      <button class="side-btn" id="clear">✕ Clear my parts</button>
-      <button class="side-btn" id="reset">↺ Reset challenge</button>
-    </div>
-    <canvas id="play" width="1280" height="720"></canvas>
+  <div id="toolbar" role="toolbar" aria-label="Build tools"></div>
+  <div id="challenges" role="group" aria-label="Challenges">
+    <label for="material">Material</label>
+    <select id="material"></select>
+    <span class="sep"></span>
+    <button id="clear" type="button">Clear my parts</button>
+    <button id="reset" type="button">Restart challenge</button>
   </div>
-  <footer>
-    <span id="hint"></span>
-    <span>Gravity</span>
-    <input type="range" id="gravity" min="0" max="1" step="0.05" value="0.45">
-    <span id="gravity-value">0.45×</span>
-    <span>Keys 1–8 tools · Space pause · C clear · R reset</span>
-  </footer>
+  <p id="goal">Span the chasm and roll the red ball past the golden flag.</p>
+  <canvas id="playfield" width="1280" height="720"></canvas>
+  <p id="hint">Drag between two points to join them.</p>
+  <footer>Verlet physics in plain JavaScript — no libraries, no network. Points, beams, ropes, balls and boxes; wood bends, steel holds, stone is heavy.</footer>
 </div>
-<script type="module" src="./src/main.js"></script>
+<script type="module" src="src/main.js"></script>
 </body>
 </html>

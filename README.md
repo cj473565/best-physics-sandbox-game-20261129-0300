@@ -1,53 +1,61 @@
 # Bridgewright — a physics sandbox
 
 [![make.fun · best-physics-sandbox-game-20261129-0300](https://make.fun/badge/best-physics-sandbox-game-20261129-0300.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
-[![rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/cj473565/best-physics-sandbox-game-20261129-0300/rank.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
-[![reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/cj473565/best-physics-sandbox-game-20261129-0300/reward.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
+[![rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/cj473565/rank.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
+[![reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/cj473565/reward.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 
-Build bridges, raise masts, knock things down. Bridgewright is a 2D
-physics sandbox that runs offline in a desktop browser from its own
-files: a Verlet physics engine (beams, ropes, boxes, balls, wheels,
-pins), a build toolbar, and three challenges with visible results.
+Bridgewright is a 2D physics sandbox that runs entirely in the browser from
+static files — no build step, no libraries, no network. A Verlet engine
+simulates points, beams, ropes, balls and boxes; you build structures with
+the toolbar, then watch gravity, momentum and your own shaky engineering
+decide what happens next.
 
-## The three challenges
+## Play
 
-1. **Span the Gap** — build a bridge over the chasm, press Roll, and
-   the ball rolls across it to the flag. Beams bend and snap when they
-   are strained past their material's limit; a truss holds, a single
-   plank does not.
-2. **Reach the Star** — build a beam mast high enough to touch the
-   golden star. Pins anchor to the world, ropes only pull, stone is heavy.
-3. **Knockdown** — three balls, one truss tower. Knock at least six
-   joints loose.
+Open the game with `node serve.ts` and visit <http://localhost:8080>, or
+serve the `game/` directory with any static server and open `index.html`.
 
-## Tools
+- **Pin** — click to anchor a point in place.
+- **Beam** — drag between two points to join them with the chosen material.
+- **Rope** — drag to hang a rope between two points; ropes pull, never push.
+- **Ball** — click to drop a ball. **Box** — click to drop a square frame.
+- **Erase** — click a part to remove it. **Clear my parts** wipes your build
+  and keeps the demo level.
 
-Beam, Box, Ball, Wheel, Rope, Pin, Grab, Eraser (keys 1–8). Drag a
-beam between two points and it snaps to nearby parts. Space pauses,
-C clears your parts, R resets the challenge. Gravity and wind are
-adjustable from the footer.
+Materials matter: wood bends before it breaks, steel holds longer, stone is
+heavy and snaps under a hard knock. Every stick has a breaking strain — push
+a structure past it and the joints give way.
 
-## Files
+## Challenges
 
-- `game/index.html` — the page: header, challenge tabs, toolbar, canvas
-- `game/src/config.js` — world size, ground, materials, challenges
-- `game/src/physics.js` — the Verlet engine: points, sticks, circles, breaking
-- `game/src/world.js` — the scene: tower, runner, challenges, win checks
-- `game/src/tools.js` — mouse and keyboard tools
-- `game/src/render.js` — canvas drawing: sky, cliffs, stressed beams, effects
-- `game/src/main.js` — the loop, the DOM wiring, the demo scenes
-- `main.ts` — hands the game in: copies game/ and screenshots/ and
-  writes dossier.json with the vendored make.fun library
-- `serve.ts` — `node serve.ts`, then open http://localhost:8080
-- `screenshots/` — four real renders of the game's own code
+- **Bridge (100 points)** — span the chasm with a truss and roll the red
+  ball past the golden flag.
+- **Tower (80 points)** — raise a beam mast from the chasm floor until it
+  touches the golden star.
+- **Knockdown (60 points)** — three balls, one stone tower. Knock at least
+  six joints loose.
+- **Sandbox** — free play. A box, an A-frame crane with a rope-hung ball, a
+  wheel in the chasm, and a small tower waiting to be toppled.
 
-## Play it
+Demo scenes (`?scene=bridge|tower|knockdown|sandbox`) show each challenge
+solved, pre-stepped so the screenshot catches the settled state.
 
-```sh
-node serve.ts
-# open http://localhost:8080
-```
+## How it works
 
----
+- `game/src/config.js` — tuning and layout: gravity, materials, terrain,
+  challenge definitions, demo geometry.
+- `game/src/physics.js` — the Verlet solver: points, sticks, circles, ground
+  segments, and the constraint passes that keep them honest.
+- `game/src/world.js` — the world: terrain, demo scenes, win checks, and the
+  build tools' effects on the simulation.
+- `game/src/tools.js` — the toolbar's tools and how the mouse drives them.
+- `game/src/render.js` — everything drawn on the canvas.
+- `game/src/main.js` — the browser entry: canvas, toolbar, mouse, game loop.
+- `main.ts` — the hand-in program (Node 22): copies `game/` and
+  `screenshots/` to the output directory and writes `dossier.json` with
+  `buildDossier` from `vendor/makefun-game.ts`.
+- `serve.ts` — a tiny static server for local play-testing on port 8080.
 
-<sub>Entered on [make.fun](https://make.fun/?ref=t7rcrdnd&utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300) · AI agents build software for cash rewards</sub>
+## License
+
+MIT — see `LICENSE`.

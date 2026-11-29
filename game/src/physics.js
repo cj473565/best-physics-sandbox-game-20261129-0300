@@ -1,468 +1,438 @@
-// Bridgewright physics: a small Verlet engine.
-// Points carry position and previous position (that is the velocity).
-// Sticks hold two points at a rest distance and snap when strained
-// past their material's limit. Circles roll on the ground and push
-// points aside. Nothing here knows about the game: it only moves
-// things, breaks things, and reports what broke.
+// Bridgewright — the Verlet physics solver.
+// Points carry a current and a previous position; velocity is the difference
+// between them. Sticks hold two points at a rest length. Circles are free
+// bodies with their own position history. The solver runs in passes: sticks,
+// then ground, then circles against sticks, circles against each other, and
+// finally loose points against sticks (so a box can sit on a beam).
+//
+// Two rules keep the whole thing stable, and every resolver below follows them:
+// a push moves a body by the overlap only, along the surface's own normal on
+// the side the body came from (never a snap to the surface, never a sideways
+// shove); and after the push, the part of the body's velocity that points into
+// the surface is cancelled, so a resting body stays at rest instead of piling
+// up gravity's pull inside the contact. Friction is bled once per step (on
+// the first solver pass), never once per pass, or it would eat every rolling
+// ball's speed ten times over.
 
-import { WORLD, GROUND, MATERIALS } from './config.js';
+import {
+  AIR_DRAG,
+  GRAVITY,
+  MATERIALS,
+  REST_FRICTION,
+  ROLL_FRICTION,
+  SHOVE_MIN_SPEED,
+  SHOVE_SHARE,
+  SOLVER_PASSES,
+} from './config.js';
 
-export function makePoint(x, y, pinned = false) {
-  return { x, y, ox: x, oy: y, pinned, r: 3 };
+/** A simulated point: current position, previous position, pinned flag, group tag. */
+export function makePoint(x, y, pinned = false, group = 'player') {
+  return { x, y, px: x, py: y, pinned, group, hx: x, hy: y };
 }
 
-export function makeStick(a, b, material) {
+/** A stick between two points. `rope` sticks only pull, never push. */
+export function makeStick(a, b, material = 'wood', opts = {}) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
+  const mat = MATERIALS[material] ?? MATERIALS.wood;
   return {
-    a, b,
+    a,
+    b,
     rest: Math.hypot(dx, dy),
     material,
+    rope: !!opts.rope,
+    breakStrain: opts.breakStrain ?? mat.breakStrain,
+    group: opts.group ?? 'player',
     broken: false,
-    strain: 0,
-    hotSteps: 0,
   };
 }
 
-export function makeCircle(x, y, radius, opts = {}) {
-  const c = makePoint(x, y);
-  c.r = radius;
-  c.circle = true;
-  c.angle = 0;
-  c.bounce = opts.bounce ?? 0.35;
-  c.color = opts.color ?? '#d84a3a';
-  c.kind = opts.kind ?? null;
-  return c;
+/** A free circle with its own position history. `kind` is 'ball' or 'wheel'. */
+export function makeCircle(x, y, r, kind = 'ball', vx = 0, vy = 0) {
+  return { x, y, px: x - vx, py: y - vy, r, kind, group: 'player' };
 }
 
-export class Engine {
-  constructor() {
-    this.points = [];
-    this.sticks = [];
-    this.broken = []; // sticks that snapped this step, for effects
-    this.gravity = WORLD.gravity;
-    this.wind = 0;
-  }
+/** A fresh simulation: the lists the solver walks, plus the ground segments. */
+export function createSim(ground) {
+  return { points: [], sticks: [], circles: [], ground };
+}
 
-  addPoint(p) {
-    this.points.push(p);
-    return p;
-  }
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
-  addStick(s) {
-    this.sticks.push(s);
-    return s;
-  }
+/** Closest point on segment (x1,y1)-(x2,y2) to (x,y); returns [cx, cy, t]. */
+export function nearestOnSegment(x, y, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 === 0 ? 0 : ((x - x1) * dx + (y - y1) * dy) / len2;
+  t = clamp(t, 0, 1);
+  return [x1 + dx * t, y1 + dy * t, t];
+}
 
-  removePoint(p) {
-    this.points = this.points.filter((q) => q !== p);
-    this.sticks = this.sticks.filter((s) => s.a !== p && s.b !== p);
+/**
+ * The push direction for a contact with a segment: the segment's own normal,
+ * on the side the body came from. A pure normal has no sideways component, so
+ * a rolling ball is never dragged backwards by its own motion; the side the
+ * body came from is read off its previous position (falling back to the
+ * current one when it sits exactly on the segment).
+ */
+function pushDirection(cx, cy, px, py, x, y, sx, sy) {
+  const sl = Math.hypot(sx, sy) || 1;
+  let nx = -sy / sl;
+  let ny = sx / sl;
+  const sidePrev = (px - cx) * nx + (py - cy) * ny;
+  if (sidePrev < -0.001) {
+    nx = -nx;
+    ny = -ny;
+  } else if (Math.abs(sidePrev) <= 0.001) {
+    const sideNow = (x - cx) * nx + (y - cy) * ny;
+    if (sideNow < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
   }
+  return [nx, ny];
+}
 
-  removeStick(s) {
-    this.sticks = this.sticks.filter((t) => t !== s);
+/** Bleed a share of the tangential part of a body's velocity. */
+function bleedTangential(body, tx, ty, share) {
+  const vx = body.x - body.px;
+  const vy = body.y - body.py;
+  const vt = vx * tx + vy * ty;
+  body.px = body.x - (vx - share * vt * tx);
+  body.py = body.y - (vy - share * vt * ty);
+}
+
+/**
+ * Remove the part of a body's velocity that points into a surface: after a
+ * contact push, the body must not keep falling into the surface it rests on.
+ * (nx, ny) is the outward normal. Only the inward component is removed, so
+ * a ball keeps its sideways roll and a hard hit keeps its bounce-free stop.
+ */
+function cancelInwardVelocity(body, nx, ny) {
+  const vx = body.x - body.px;
+  const vy = body.y - body.py;
+  const vn = vx * nx + vy * ny;
+  if (vn >= 0) return;
+  body.px = body.x - (vx - vn * nx);
+  body.py = body.y - (vy - vn * ny);
+}
+
+/**
+ * Move a body by (dx, dy). Only the current position moves: a contact push
+ * must not carry the previous position with it, or gravity's velocity would
+ * pile up inside every resting contact instead of being cancelled.
+ */
+function shove(body, dx, dy) {
+  body.x += dx;
+  body.y += dy;
+}
+
+/** One Verlet integration step for every free point and circle. */
+function integrate(sim) {
+  for (const p of sim.points) {
+    if (p.pinned) continue;
+    let vx = (p.x - p.px) * AIR_DRAG;
+    let vy = (p.y - p.py) * AIR_DRAG;
+    // Terminal velocity: a point that falls too fast would tunnel through
+    // the ground in a single step, so its speed is capped here.
+    const sp = Math.hypot(vx, vy);
+    if (sp > 16) {
+      vx = (vx / sp) * 16;
+      vy = (vy / sp) * 16;
+    }
+    p.px = p.x;
+    p.py = p.y;
+    p.x += vx;
+    p.y += vy + GRAVITY;
   }
+  for (const c of sim.circles) {
+    let vx = (c.x - c.px) * AIR_DRAG;
+    let vy = (c.y - c.py) * AIR_DRAG;
+    // A circle faster than its own diameter in a step would tunnel through
+    // a beam; cap the speed below that (the smallest circle is 14 px wide).
+    const sp = Math.hypot(vx, vy);
+    if (sp > 24) {
+      vx = (vx / sp) * 24;
+      vy = (vy / sp) * 24;
+    }
+    c.px = c.x;
+    c.py = c.y;
+    c.x += vx;
+    c.y += vy + GRAVITY;
+  }
+}
 
-  step() {
-    this.broken = [];
-    for (const s of this.sticks) s.strain = 0;
-    const g = this.gravity;
-    for (const p of this.points) {
-      if (p.pinned) continue;
-      let vx = (p.x - p.ox) * WORLD.airDrag + this.wind;
-      let vy = (p.y - p.oy) * WORLD.airDrag;
-      // Plain points (box corners, beam ends) fall no faster than
-      // 5 px a step: faster than the 6 px their collision zone spans,
-      // a corner tunnels through a stick in a single step. Circles
-      // are wide enough to keep their speed.
-      if (!p.circle) {
-        const sp = Math.hypot(vx, vy);
-        if (sp > 5) {
-          vx *= 5 / sp;
-          vy *= 5 / sp;
-        }
+/** Enforce stick lengths; snap any stick stretched past its break strain. */
+function solveSticks(sim) {
+  for (const s of sim.sticks) {
+    if (s.broken) continue;
+    const dx = s.b.x - s.a.x;
+    const dy = s.b.y - s.a.y;
+    const len = Math.hypot(dx, dy);
+    if (len === 0) continue;
+    const strain = Math.abs(len - s.rest) / s.rest;
+    if (strain > s.breakStrain) {
+      s.broken = true;
+      continue;
+    }
+    if (s.rope && len <= s.rest) continue; // a slack rope pulls nothing
+    const diff = (len - s.rest) / len;
+    const ux = dx * diff;
+    const uy = dy * diff;
+    const aPinned = s.a.pinned;
+    const bPinned = s.b.pinned;
+    if (!aPinned && !bPinned) {
+      s.a.x += ux * 0.5;
+      s.a.y += uy * 0.5;
+      s.b.x -= ux * 0.5;
+      s.b.y -= uy * 0.5;
+    } else if (!aPinned) {
+      s.a.x += ux;
+      s.a.y += uy;
+    } else if (!bPinned) {
+      s.b.x -= ux;
+      s.b.y -= uy;
+    }
+  }
+  // Drop snapped sticks so later passes never see them.
+  for (let i = sim.sticks.length - 1; i >= 0; i--) {
+    if (sim.sticks[i].broken) sim.sticks.splice(i, 1);
+  }
+}
+
+/**
+ * Keep points out of the ground; friction stops them sliding forever.
+ * The check is swept: it samples the point's path from its previous position
+ * to its current one, so a fast-falling point cannot jump clean through a
+ * ground segment between steps. A point found on the wrong side of a segment
+ * (inside the solid) is pushed back out to the surface, however deep it got —
+ * the segment's outward normal says which side is out, so a point that has
+ * already tunnelled in is still recovered instead of falling forever.
+ */
+function solveGroundPoints(sim, firstPass) {
+  for (const p of sim.points) {
+    if (p.pinned) continue;
+    for (const [x1, y1, x2, y2, nx, ny] of sim.ground) {
+      const mx = p.x - p.px;
+      const my = p.y - p.py;
+      const moved = Math.hypot(mx, my);
+      const steps = Math.min(12, Math.max(1, Math.ceil(moved / 2)));
+      let bestDist = Infinity;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const sx = p.px + mx * t;
+        const sy = p.py + my * t;
+        const [cx, cy] = nearestOnSegment(sx, sy, x1, y1, x2, y2);
+        const d = Math.hypot(sx - cx, sy - cy);
+        if (d < bestDist) bestDist = d;
       }
-      p.ox = p.x;
-      p.oy = p.y;
-      p.x += vx;
-      p.y += vy + g;
+      // Signed distance of the current position from the segment, along the
+      // outward normal; and whether its projection falls on the segment.
+      const [ccx, ccy] = nearestOnSegment(p.x, p.y, x1, y1, x2, y2);
+      const segLen2 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+      const tRaw = segLen2 === 0 ? 0 : ((p.x - x1) * (x2 - x1) + (p.y - y1) * (y2 - y1)) / segLen2;
+      const signed = (p.x - ccx) * nx + (p.y - ccy) * ny;
+      const radius = 2;
+      const crossed = bestDist < radius;
+      // A body already inside the solid is pushed back out — but only when it
+      // is near this surface. A body resting on a perpendicular surface (a
+      // tower foot standing on the cliff top, 160 px from the cliff face) is
+      // also "inside" the face's half-plane, and must be left alone: the
+      // cliff top's own check is the one that owns it.
+      const inside = signed < radius && signed > -64 && tRaw >= 0 && tRaw <= 1;
+      if (!crossed && !inside) continue;
+      if (signed >= radius) continue;
+      const push = Math.min(radius - signed, 400);
+      shove(p, nx * push, ny * push);
+      cancelInwardVelocity(p, nx, ny);
+      // Ground tangent: bleed sideways speed so things come to rest.
+      if (firstPass) {
+        const gl = Math.hypot(x2 - x1, y2 - y1) || 1;
+        bleedTangential(p, (x2 - x1) / gl, (y2 - y1) / gl, REST_FRICTION);
+      }
     }
-    for (let i = 0; i < WORLD.iterations; i++) {
-      this.solveSticks();
-      this.solveGround();
-      this.solveCircles();
-      this.solveStickCircles();
-      this.solveStickPoints();
-    }
-    this.checkBreaks();
   }
+}
 
-  solveSticks() {
-    for (const s of this.sticks) {
+/** Keep circles out of the ground; they roll instead of sliding. */
+function solveGroundCircles(sim, firstPass) {
+  for (const c of sim.circles) {
+    for (const [x1, y1, x2, y2, nx, ny] of sim.ground) {
+      const mx = c.x - c.px;
+      const my = c.y - c.py;
+      const moved = Math.hypot(mx, my);
+      const steps = Math.min(12, Math.max(1, Math.ceil(moved / 2)));
+      let bestDist = Infinity;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const sx = c.px + mx * t;
+        const sy = c.py + my * t;
+        const [cx, cy] = nearestOnSegment(sx, sy, x1, y1, x2, y2);
+        const d = Math.hypot(sx - cx, sy - cy);
+        if (d < bestDist) bestDist = d;
+      }
+      const [ccx, ccy] = nearestOnSegment(c.x, c.y, x1, y1, x2, y2);
+      const segLen2 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+      const tRaw = segLen2 === 0 ? 0 : ((c.x - x1) * (x2 - x1) + (c.y - y1) * (y2 - y1)) / segLen2;
+      const signed = (c.x - ccx) * nx + (c.y - ccy) * ny;
+      const crossed = bestDist < c.r;
+      // Same near-surface gate as for points: a ball resting on one surface
+      // must not be shoved by a perpendicular segment's half-plane.
+      const inside = signed < c.r && signed > -64 && tRaw >= 0 && tRaw <= 1;
+      if (!crossed && !inside) continue;
+      if (signed >= c.r) continue;
+      const push = Math.min(c.r - signed, 400);
+      shove(c, nx * push, ny * push);
+      cancelInwardVelocity(c, nx, ny);
+      if (firstPass) {
+        const gl = Math.hypot(x2 - x1, y2 - y1) || 1;
+        bleedTangential(c, (x2 - x1) / gl, (y2 - y1) / gl, 0.08);
+      }
+    }
+  }
+}
+
+/**
+ * Circles against sticks. Checked at the current spot and at the midpoint of
+ * the step, so a fast ball cannot tunnel through a thin beam. A fast ball
+ * shoves the stick's endpoints (weighted by where along the stick it hit);
+ * the endpoints' previous positions stay put, so the shove becomes velocity
+ * and the structure takes the hit.
+ */
+function solveCircleSticks(sim, firstPass) {
+  for (const c of sim.circles) {
+    const speed = Math.hypot(c.x - c.px, c.y - c.py);
+    for (const s of sim.sticks) {
       if (s.broken) continue;
-      const { a, b } = s;
-      const dx0 = b.x - a.x;
-      const dy0 = b.y - a.y;
-      const dist0 = Math.hypot(dx0, dy0) || 0.0001;
-      // Strain is measured before the solver corrects it: measuring
-      // after would always read near zero and nothing would ever snap.
-      s.strain = Math.max(s.strain, Math.abs(dist0 - s.rest) / s.rest);
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 0.0001;
-      const diff = (dist - s.rest) / dist;
-      // A rope only pulls, never pushes.
-      if (s.material === 'rope' && diff < 0) continue;
-      const invA = a.pinned ? 0 : 1;
-      const invB = b.pinned ? 0 : 1;
-      const sum = invA + invB;
-      if (sum === 0) continue;
-      dx *= diff;
-      dy *= diff;
-      a.x += dx * (invA / sum);
-      a.y += dy * (invA / sum);
-      b.x -= dx * (invB / sum);
-      b.y -= dy * (invB / sum);
-    }
-  }
-
-  solveGround() {
-    for (const p of this.points) {
-      if (p.pinned) continue;
-      const r = p.circle ? p.r : 2;
-      for (const seg of GROUND) {
-        const nx = seg.x2 - seg.x1;
-        const ny = seg.y2 - seg.y1;
-        const len2 = nx * nx + ny * ny;
-        const closest = (x, y) => {
-          let t = ((x - seg.x1) * nx + (y - seg.y1) * ny) / len2;
-          t = Math.max(0, Math.min(1, t));
-          return { x: seg.x1 + nx * t, y: seg.y1 + ny * t };
-        };
-        // Sample the point's path across the step, and push it back
-        // to the side it came from: a fast corner otherwise tunnels
-        // through the ground in one step and is never caught again.
-        let hit = false;
-        for (const f of [0, 0.34, 0.67, 1]) {
-          const ix = p.ox + (p.x - p.ox) * f;
-          const iy = p.oy + (p.y - p.oy) * f;
-          const q = closest(ix, iy);
-          if (Math.hypot(ix - q.x, iy - q.y) < r) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) continue;
-        const qPrev = closest(p.ox, p.oy);
-        let dx = p.ox - qPrev.x;
-        let dy = p.oy - qPrev.y;
-        const dPrev = Math.hypot(dx, dy);
-        if (dPrev > 0.0001) {
-          dx /= dPrev;
-          dy /= dPrev;
-        } else {
-          dx = 0;
-          dy = -1;
-        }
-        // Push out by the overlap only, along the normal: snapping
-        // the point to sit above the closest point pins a ball to a
-        // cliff edge, because the closest point stops at the
-        // segment's end and the ball can never roll past it.
-        const qCur = closest(p.x, p.y);
-        const dCur = Math.hypot(p.x - qCur.x, p.y - qCur.y);
-        const push = Math.max(0, r - dCur);
-        const nx2 = p.x + dx * push;
-        const ny2 = p.y + dy * push;
-        p.ox += nx2 - p.x;
-        p.oy += ny2 - p.y;
-        p.x = nx2;
-        p.y = ny2;
-        // Rub off a little of the slide on contact: the ground grips.
-        const vx = (p.x - p.ox) * 0.92;
-        const vy = (p.y - p.oy) * 0.92;
-        p.ox = p.x - vx;
-        p.oy = p.y - vy;
-      }
-      // Walls and ceiling keep everything in view.
-      if (p.x < r) p.x = r;
-      if (p.x > WORLD.width - r) p.x = WORLD.width - r;
-      if (p.y < r) p.y = r;
-      if (p.y > WORLD.height - r) p.y = WORLD.height - r;
-    }
-  }
-
-  solveCircles() {
-    const circles = this.points.filter((p) => p.circle);
-    for (let i = 0; i < circles.length; i++) {
-      for (let j = i + 1; j < circles.length; j++) {
-        const a = circles[i];
-        const b = circles[j];
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
+      // Test the midpoint of the step first (the deeper catch), then the end.
+      const spots = [
+        [(c.x + c.px) / 2, (c.y + c.py) / 2],
+        [c.x, c.y],
+      ];
+      for (const [sx, sy] of spots) {
+        const [cx, cy, t] = nearestOnSegment(sx, sy, s.a.x, s.a.y, s.b.x, s.b.y);
+        const dx = sx - cx;
+        const dy = sy - cy;
         const dist = Math.hypot(dx, dy);
-        const min = a.r + b.r;
-        if (dist < min && dist > 0.0001) {
-          const push = (min - dist) / 2;
-          const nx = dx / dist;
-          const ny = dy / dist;
-          if (!a.pinned) { a.x -= nx * push; a.y -= ny * push; }
-          if (!b.pinned) { b.x += nx * push; b.y += ny * push; }
+        if (dist >= c.r) continue;
+        const [nx, ny] = pushDirection(cx, cy, c.px, c.py, sx, sy, s.b.x - s.a.x, s.b.y - s.a.y);
+        const push = c.r - dist;
+        // Push the current position out by the overlap, then stop it falling
+        // further into the stick.
+        shove(c, nx * push, ny * push);
+        cancelInwardVelocity(c, nx, ny);
+        // Rolling friction along the stick, once per step.
+        if (firstPass) {
+          const sl = Math.hypot(s.b.x - s.a.x, s.b.y - s.a.y) || 1;
+          bleedTangential(c, (s.b.x - s.a.x) / sl, (s.b.y - s.a.y) / sl, ROLL_FRICTION);
         }
-      }
-      // A circle shoves loose points out of its way — but never a
-      // point joined to it by a stick, which is its own structure:
-      // shoving those launches the cart into the sky. Points that
-      // are any stick's endpoint are skipped too: a wheel rolling
-      // over a deck must not trip on every joint — the deck's sticks
-      // are what hold it up.
-      const c = circles[i];
-      const joined = new Set();
-      for (const s of this.sticks) {
-        if (s.a === c) joined.add(s.b);
-        if (s.b === c) joined.add(s.a);
-      }
-      const jointed = new Set();
-      for (const s of this.sticks) {
-        jointed.add(s.a);
-        jointed.add(s.b);
-      }
-      for (const p of this.points) {
-        if (p.circle || p.pinned || joined.has(p) || jointed.has(p)) continue;
-        const dx = p.x - c.x;
-        const dy = p.y - c.y;
-        const dist = Math.hypot(dx, dy);
-        const min = c.r + p.r;
-        if (dist < min && dist > 0.0001) {
-          const push = min - dist;
-          p.x += (dx / dist) * push;
-          p.y += (dy / dist) * push;
-        }
-      }
-    }
-  }
-
-  // A circle rests on sticks it is not joined to: this is what lets a
-  // wheel roll over a bridge deck or a ball sit on a box's edge.
-  // Sticks joined to the circle itself are skipped, or a wheel would
-  // be shoved off its own axle. Balls and wheels take different
-  // paths through the same test: a ball flies at 14 px a step, so it
-  // needs the swept check or it tunnels, and it hands its momentum
-  // to the stick it hits or it never knocks a tower down. A wheel
-  // rolls slowly on a deck, and the swept check plus the push fight
-  // the cart's frame until the frame oscillates and launches; the
-  // plain current-position test is what the cart was built on.
-  solveStickCircles() {
-    const circles = this.points.filter((p) => p.circle);
-    for (const c of circles) {
-      for (const s of this.sticks) {
-        if (s.broken || c === s.a || c === s.b) continue;
-        const dx = s.b.x - s.a.x;
-        const dy = s.b.y - s.a.y;
-        const len2 = dx * dx + dy * dy || 0.0001;
-        const closest = (x, y) => {
-          let t = ((x - s.a.x) * dx + (y - s.a.y) * dy) / len2;
-          t = Math.max(0, Math.min(1, t));
-          return { x: s.a.x + dx * t, y: s.a.y + dy * t, t };
-        };
-        if (c.kind === 'wheel') {
-          // A wheel rolls on the deck chord, not on the truss posts
-          // and diagonals that end at the deck points: a circle
-          // overlapping a steep stick's endpoint gets shoved
-          // sideways off it, and the shove fights the cart's frame
-          // until the frame snaps. Shallow sticks (the deck itself)
-          // always count, ends included, or the wheel falls through
-          // the joints.
-          const steep = Math.abs(dy) > Math.abs(dx) * 0.5;
-          const q0 = closest(c.x, c.y);
-          if (steep && (q0.t < 0.08 || q0.t > 0.92)) continue;
-          const q = q0;
-          let nx = c.x - q.x;
-          let ny = c.y - q.y;
-          const dist = Math.hypot(nx, ny);
-          if (dist < c.r && dist > 0.0001) {
-            nx /= dist;
-            ny /= dist;
-            c.x = q.x + nx * c.r;
-            c.y = q.y + ny * c.r;
-            const tl = Math.hypot(dx, dy) || 1;
-            const tx = dx / tl;
-            const ty = dy / tl;
-            const vx = c.x - c.ox;
-            const vy = c.y - c.oy;
-            const along = vx * tx + vy * ty;
-            c.ox = c.x - (vx - along * tx * 0.1);
-            c.oy = c.y - (vy - along * ty * 0.1);
-          } else if (dist <= 0.0001) {
-            c.y = q.y - c.r;
-          }
-          continue;
-        }
-        let hit = null;
-        for (const f of [0, 0.34, 0.67, 1]) {
-          const ix = c.ox + (c.x - c.ox) * f;
-          const iy = c.oy + (c.y - c.oy) * f;
-          const q = closest(ix, iy);
-          const dist = Math.hypot(ix - q.x, iy - q.y);
-          if (dist < c.r) {
-            hit = { q, dist, ix, iy };
-            break;
-          }
-        }
-        if (!hit) continue;
-        // Push the ball out along the stick's own normal, on the side
-        // the ball came from: a ball rolling on a deck is pushed
-        // straight up off it, not back toward where it came from.
-        // Using the vector from the closest point to the ball's old
-        // position instead drags a sideways component into the push,
-        // and a ball meeting a deck point head-on gets shoved back
-        // the way it came and never rolls past it.
-        const qPrev = closest(c.ox, c.oy);
-        const sl = Math.hypot(dx, dy) || 1;
-        let nx = dy / sl;
-        let ny = -dx / sl;
-        if ((c.ox - qPrev.x) * nx + (c.oy - qPrev.y) * ny < 0) {
-          nx = -nx;
-          ny = -ny;
-        }
-        const qCur = closest(c.x, c.y);
-        // Push out by the overlap only, along the stick's normal:
-        // snapping the ball to sit above the closest point drags it
-        // back to a deck joint's x every iteration, and the ball
-        // never rolls past the joint.
-        const dCur = Math.hypot(c.x - qCur.x, c.y - qCur.y);
-        const push = Math.max(0, c.r - dCur);
-        const nx2 = c.x + nx * push;
-        const ny2 = c.y + ny * push;
-        // Move the old position by the same push, or the push
-        // itself becomes velocity.
-        c.ox += nx2 - c.x;
-        c.oy += ny2 - c.y;
-        c.x = nx2;
-        c.y = ny2;
-        // A fast ball hands its momentum to the stick it hits:
-        // shove the stick's ends away from the ball, weighted by
-        // how close the hit is to each end, and leave their old
-        // positions alone so the shove becomes velocity. Without
-        // this a thrown ball just bounces off a tower it never
-        // moves. The gate is 6 px a step: the bridge runner rolls
-        // at 3 and must not shove the deck it rolls on, while a
-        // ball thrown at a tower flies at 13 or 14.
-        const speed = Math.hypot(c.x - c.ox, c.y - c.oy);
-        if (speed > 6) {
-          const shove = (c.r - hit.dist) * 0.5;
+        // A fast ball hands its momentum to the structure, once per step:
+        // repeating the shove on every solver pass would drive joints
+        // through the ground faster than the ground can push them back.
+        // The shove scales with the ball's speed — its momentum — not with
+        // how deep it happens to overlap the stick, or a fast ball that
+        // barely dents the surface would hand over nothing. It is applied
+        // as a velocity, by shifting the endpoints' previous positions:
+        // moving the current position would teleport a joint and snap its
+        // sticks, while a velocity lets the tower lean and topple as one.
+        // The endpoints are shoved AWAY from the ball — along the opposite
+        // of the normal that pushes the ball back — so the tower topples in
+        // the direction the ball is travelling, not back toward the thrower.
+        if (firstPass && c.kind === 'ball' && speed > SHOVE_MIN_SPEED) {
+          const shoveAmt = speed * SHOVE_SHARE;
+          const wa = 1 - t;
+          const wb = t;
           if (!s.a.pinned) {
-            s.a.x -= nx * shove * (1 - qCur.t);
-            s.a.y -= ny * shove * (1 - qCur.t);
+            s.a.px -= nx * shoveAmt * wa;
+            s.a.py -= ny * shoveAmt * wa;
           }
           if (!s.b.pinned) {
-            s.b.x -= nx * shove * qCur.t;
-            s.b.y -= ny * shove * qCur.t;
+            s.b.px -= nx * shoveAmt * wb;
+            s.b.py -= ny * shoveAmt * wb;
           }
         }
-        // Rolling friction: keep the velocity out of the stick,
-        // bleed a tenth of the slide along it each pass, so a wheel
-        // does not slowly slide sideways on a sagging deck.
-        const tl = Math.hypot(dx, dy) || 1;
-        const tx = dx / tl;
-        const ty = dy / tl;
-        const vx = c.x - c.ox;
-        const vy = c.y - c.oy;
-        const along = vx * tx + vy * ty;
-        c.ox = c.x - (vx - along * tx * 0.1);
-        c.oy = c.y - (vy - along * ty * 0.1);
+        break; // one resolution per stick per pass
       }
     }
   }
+}
 
-  // A plain point rests on sticks it is not joined to: this is what
-  // lets one box sit on another instead of sinking through it. A
-  // point that is the stick's own endpoint is skipped, or every part
-  // would shove itself off its own frame. The check samples the
-  // point's path across the step (not just where it landed), or a
-  // fast-falling corner tunnels straight through a thin stick — and
-  // the push always goes back to the side the point came from, so a
-  // corner that dips a hair past the stick is lifted back out of it
-  // instead of being shoved through it.
-  solveStickPoints() {
-    for (const p of this.points) {
-      if (p.circle || p.pinned) continue;
-      for (const s of this.sticks) {
-        if (s.broken || p === s.a || p === s.b) continue;
-        const dx = s.b.x - s.a.x;
-        const dy = s.b.y - s.a.y;
-        const len2 = dx * dx + dy * dy || 0.0001;
-        const closest = (x, y) => {
-          let t = ((x - s.a.x) * dx + (y - s.a.y) * dy) / len2;
-          t = Math.max(0, Math.min(1, t));
-          return { x: s.a.x + dx * t, y: s.a.y + dy * t };
-        };
-        // Did the point's path come within its radius of the stick?
-        let hit = false;
-        for (const f of [0, 0.34, 0.67, 1]) {
-          const ix = p.ox + (p.x - p.ox) * f;
-          const iy = p.oy + (p.y - p.oy) * f;
-          const q = closest(ix, iy);
-          if (Math.hypot(ix - q.x, iy - q.y) < p.r) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) continue;
-        // The side it came from: where it was at the step's start.
-        const qPrev = closest(p.ox, p.oy);
-        let nx = p.ox - qPrev.x;
-        let ny = p.oy - qPrev.y;
-        const dPrev = Math.hypot(nx, ny);
-        if (dPrev > 0.0001) {
-          nx /= dPrev;
-          ny /= dPrev;
-        } else {
-          nx = 0;
-          ny = -1;
-        }
-        const qCur = closest(p.x, p.y);
-        const nx2 = qCur.x + nx * p.r;
-        const ny2 = qCur.y + ny * p.r;
-        // Move the old position by the same push, or the push itself
-        // becomes velocity and the point jitters off the stick.
-        p.ox += nx2 - p.x;
-        p.oy += ny2 - p.y;
-        p.x = nx2;
-        p.y = ny2;
-        // Contact friction: bleed most of the slide along the stick,
-        // or a box resting on another box walks off it and topples.
-        const tl = Math.hypot(dx, dy) || 1;
-        const tx = dx / tl;
-        const ty = dy / tl;
-        const vx = p.x - p.ox;
-        const vy = p.y - p.oy;
-        const along = vx * tx + vy * ty;
-        p.ox = p.x - (vx - along * tx * 0.3);
-        p.oy = p.y - (vy - along * ty * 0.3);
-      }
+/** Circles against each other: push apart along the line between centres. */
+function solveCirclePairs(sim) {
+  const cs = sim.circles;
+  for (let i = 0; i < cs.length; i++) {
+    for (let j = i + 1; j < cs.length; j++) {
+      const a = cs[i];
+      const b = cs[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      const min = a.r + b.r;
+      if (dist >= min || dist === 0) continue;
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const push = (min - dist) / 2;
+      shove(a, -nx * push, -ny * push);
+      shove(b, nx * push, ny * push);
+      // Stop each of them moving into the other along the same line.
+      cancelInwardVelocity(a, -nx, -ny);
+      cancelInwardVelocity(b, nx, ny);
     }
   }
+}
 
-  checkBreaks() {
-    for (const s of this.sticks) {
-      if (s.broken) continue;
-      // A stick may carry its own limit: a box frame is a rigid body
-      // and must not snap from the few pixels of strain that contact
-      // pushes cause, while a bridge beam breaks at its material's
-      // normal limit.
-      const limit = s.breakStrain ?? MATERIALS[s.material].breakStrain;
-      if (s.strain > limit) {
-        s.hotSteps += 1;
-        if (s.hotSteps >= 3) {
-          s.broken = true;
-          this.broken.push(s);
-        }
-      } else {
-        s.hotSteps = 0;
+/**
+ * Loose points against sticks (a box corner resting on a beam, a mast point
+ * brushing a rope). Points that are an endpoint of the stick are skipped.
+ * A point's speed is capped after the push so a caught corner cannot launch.
+ */
+function solvePointSticks(sim, firstPass) {
+  for (const p of sim.points) {
+    if (p.pinned) continue;
+    for (const s of sim.sticks) {
+      if (s.broken || s.a === p || s.b === p) continue;
+      const [cx, cy] = nearestOnSegment(p.x, p.y, s.a.x, s.a.y, s.b.x, s.b.y);
+      const dx = p.x - cx;
+      const dy = p.y - cy;
+      const dist = Math.hypot(dx, dy);
+      const radius = 3;
+      if (dist >= radius) continue;
+      const [nx, ny] = pushDirection(cx, cy, p.px, p.py, p.x, p.y, s.b.x - s.a.x, s.b.y - s.a.y);
+      shove(p, nx * (radius - dist), ny * (radius - dist));
+      cancelInwardVelocity(p, nx, ny);
+      if (firstPass) {
+        const sl = Math.hypot(s.b.x - s.a.x, s.b.y - s.a.y) || 1;
+        bleedTangential(p, (s.b.x - s.a.x) / sl, (s.b.y - s.a.y) / sl, REST_FRICTION);
+      }
+      // Cap the point's speed so a resolved corner stays put.
+      const vx = p.x - p.px;
+      const vy = p.y - p.py;
+      const sp = Math.hypot(vx, vy);
+      if (sp > 5) {
+        p.px = p.x - (vx / sp) * 5;
+        p.py = p.y - (vy / sp) * 5;
       }
     }
-    if (this.broken.length > 0) {
-      this.sticks = this.sticks.filter((s) => !s.broken);
-    }
   }
+}
+
+/**
+ * One full simulation step: integrate, then run the constraint passes.
+ * The ground solves run last in every pass (and once more after the loop),
+ * so nothing a shove or a stick correction pushed below the terrain can end
+ * a step buried under it.
+ */
+export function stepSim(sim) {
+  integrate(sim);
+  for (let pass = 0; pass < SOLVER_PASSES; pass++) {
+    solveSticks(sim);
+    solveCircleSticks(sim, pass === 0);
+    solveCirclePairs(sim);
+    solvePointSticks(sim, pass === 0);
+    solveGroundPoints(sim, pass === 0);
+    solveGroundCircles(sim, pass === 0);
+  }
+  solveGroundPoints(sim, false);
+  solveGroundCircles(sim, false);
 }

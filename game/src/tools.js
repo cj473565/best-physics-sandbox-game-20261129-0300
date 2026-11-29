@@ -1,133 +1,57 @@
-// Bridgewright tools: what the mouse and keyboard do.
-// One tool is active at a time. Beam and rope drag a line between two
-// points and snap its ends to nearby parts; box, ball and wheel drop
-// one piece where you click; pin anchors a point to the world; grab
-// drags any point around; eraser removes the nearest part. Keys 1-8
-// pick tools, Space pauses, C clears, R resets the challenge.
+// Bridgewright — build tools: the toolbar's tools and how the mouse drives them.
+// A tool is either a click tool (pin, ball, box, erase act where the mouse goes
+// down) or a drag tool (beam and rope draw a link from where the drag started
+// to where it ends). This module owns the drag state; the world module owns
+// what each tool does to the simulation.
 
-import { MATERIALS, BOX, BALL, WHEEL } from './config.js';
-import { makePoint } from './physics.js';
+import { toolBall, toolBeam, toolBox, toolErase, toolPin, toolRope } from './world.js';
 
+/** The toolbar's tools, in the order they show: id, label, and a hint line. */
 export const TOOLS = [
-  { id: 'beam', name: 'Beam', key: '1', hint: 'Drag between two points to build a wooden beam' },
-  { id: 'box', name: 'Box', key: '2', hint: 'Click to drop a wooden box' },
-  { id: 'ball', name: 'Ball', key: '3', hint: 'Click to drop a bouncy ball' },
-  { id: 'wheel', name: 'Wheel', key: '4', hint: 'Click to drop a rolling wheel' },
-  { id: 'rope', name: 'Rope', key: '5', hint: 'Drag between two points to hang a rope' },
-  { id: 'pin', name: 'Pin', key: '6', hint: 'Click to anchor a point to the world' },
-  { id: 'grab', name: 'Grab', key: '7', hint: 'Drag any part around' },
-  { id: 'eraser', name: 'Eraser', key: '8', hint: 'Click a part to remove it' },
+  { id: 'pin', label: 'Pin', hint: 'Click to anchor a point in place.' },
+  { id: 'beam', label: 'Beam', hint: 'Drag between two points to join them.' },
+  { id: 'rope', label: 'Rope', hint: 'Drag to hang a rope between two points.' },
+  { id: 'ball', label: 'Ball', hint: 'Click to drop a ball.' },
+  { id: 'box', label: 'Box', hint: 'Click to drop a square frame.' },
+  { id: 'erase', label: 'Erase', hint: 'Click a part to remove it.' },
 ];
 
-const SNAP = 26;
+/** The materials the beam tool can lay down. */
+export const TOOL_MATERIALS = ['wood', 'steel', 'stone'];
 
-export class Tools {
-  constructor(world) {
-    this.world = world;
-    this.active = 'beam';
-    this.material = 'wood';
-    this.dragStart = null;
-    this.dragPoint = null;
-    this.grabbed = null;
-    this.mouse = { x: 0, y: 0, down: false };
-  }
+/** Fresh interaction state: the active tool, its material, and any drag in flight. */
+export function createToolState() {
+  return { tool: 'beam', material: 'wood', dragStart: null };
+}
 
-  setTool(id) {
-    this.active = id;
-    this.dragStart = null;
-    this.grabbed = null;
-  }
+/** The drag tools are the ones that draw a link between two spots. */
+export function isDragTool(toolId) {
+  return toolId === 'beam' || toolId === 'rope';
+}
 
-  nearestPoint(x, y, maxDist = SNAP) {
-    let best = null;
-    let bestD = maxDist;
-    for (const p of this.world.engine.points) {
-      const d = Math.hypot(p.x - x, p.y - y);
-      if (d < bestD) {
-        bestD = d;
-        best = p;
-      }
-    }
-    return best;
+/** Mouse down: start a drag, or fire a click tool at once. */
+export function toolMouseDown(state, world, x, y) {
+  if (isDragTool(state.tool)) {
+    state.dragStart = { x, y };
+    return;
   }
+  if (state.tool === 'pin') toolPin(world, x, y);
+  else if (state.tool === 'ball') toolBall(world, x, y);
+  else if (state.tool === 'box') toolBox(world, x, y);
+  else if (state.tool === 'erase') toolErase(world, x, y);
+}
 
-  nearestStick(x, y, maxDist = 14) {
-    let best = null;
-    let bestD = maxDist;
-    for (const s of this.world.engine.sticks) {
-      const mx = (s.a.x + s.b.x) / 2;
-      const my = (s.a.y + s.b.y) / 2;
-      const d = Math.hypot(mx - x, my - y);
-      if (d < bestD) {
-        bestD = d;
-        best = s;
-      }
-    }
-    return best;
-  }
+/** Mouse up: finish a drag by laying the link down. */
+export function toolMouseUp(state, world, x, y) {
+  if (!state.dragStart) return;
+  const { x: x0, y: y0 } = state.dragStart;
+  state.dragStart = null;
+  if (Math.hypot(x - x0, y - y0) < 6) return; // a tap is not a link
+  if (state.tool === 'beam') toolBeam(world, x0, y0, x, y, state.material);
+  else if (state.tool === 'rope') toolRope(world, x0, y0, x, y);
+}
 
-  onDown(x, y) {
-    this.mouse.down = true;
-    this.mouse.x = x;
-    this.mouse.y = y;
-    const w = this.world;
-    if (this.active === 'box') {
-      w.spawnBox(x, y, BOX.size, 'wood');
-    } else if (this.active === 'ball') {
-      w.spawnBall(x, y);
-    } else if (this.active === 'wheel') {
-      w.spawnWheel(x, y);
-    } else if (this.active === 'pin') {
-      w.spawnPin(x, y);
-    } else if (this.active === 'grab') {
-      this.grabbed = this.nearestPoint(x, y, 40);
-    } else if (this.active === 'eraser') {
-      const p = this.nearestPoint(x, y, 30);
-      if (p) {
-        w.engine.removePoint(p);
-      } else {
-        const s = this.nearestStick(x, y, 20);
-        if (s) w.engine.removeStick(s);
-      }
-    } else if (this.active === 'beam' || this.active === 'rope') {
-      this.dragStart = { x, y };
-      this.dragPoint = this.nearestPoint(x, y);
-    }
-  }
-
-  onMove(x, y) {
-    this.mouse.x = x;
-    this.mouse.y = y;
-    if (this.grabbed) {
-      this.grabbed.x = x;
-      this.grabbed.y = y;
-      this.grabbed.ox = x;
-      this.grabbed.oy = y;
-    }
-  }
-
-  onUp(x, y) {
-    this.mouse.down = false;
-    if (this.dragStart && (this.active === 'beam' || this.active === 'rope')) {
-      const startP = this.dragPoint ?? this.world.engine.addPoint(makePoint(this.dragStart.x, this.dragStart.y));
-      const endP = this.nearestPoint(x, y) ?? this.world.engine.addPoint(makePoint(x, y));
-      const len = Math.hypot(endP.x - startP.x, endP.y - startP.y);
-      if (len > 14 && startP !== endP) {
-        const mat = this.active === 'rope' ? 'rope' : this.material;
-        this.world.spawnBeamBetween(startP, endP, mat);
-      }
-    }
-    this.dragStart = null;
-    this.dragPoint = null;
-    this.grabbed = null;
-  }
-
-  onKey(key) {
-    const tool = TOOLS.find((t) => t.key === key);
-    if (tool) {
-      this.setTool(tool.id);
-      return tool.id;
-    }
-    return null;
-  }
+/** Cancel a drag in flight (the pointer left the canvas). */
+export function toolCancelDrag(state) {
+  state.dragStart = null;
 }
